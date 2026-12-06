@@ -124,6 +124,8 @@ export type CanonicalTransaction = {
   currency: string;
   occurredAt: Date;
   notes: string | null;
+  sourceExpenditureId?: string | null;
+  sourceDisbursementId?: string | null;
   source: "explicit" | "derived";
 };
 
@@ -348,59 +350,83 @@ function stripEmpty(value: string | null | undefined): string | null {
 }
 
 function toYear(date: Date | null | undefined, fallback: number): number {
-  return date ? date.getFullYear() : fallback;
+  return date ? date.getUTCFullYear() : fallback;
 }
 
-function buildTimelineYears(startDate: Date | null, endDate: Date | null, annualYear: number): number[] {
-  const startYear = Math.min(toYear(startDate, annualYear), annualYear);
-  const naturalEndYear = Math.max(toYear(endDate, annualYear), annualYear);
-  const endYear = Math.max(naturalEndYear, startYear + 5);
+const MIN_REPORT_YEAR = 2000;
+const MAX_REPORT_YEAR = 2100;
+const MAX_TIMELINE_YEARS = 20;
+
+function buildTimelineYears(
+  startDate: Date | null,
+  endDate: Date | null,
+  annualYear: number,
+  dataYears: number[]
+): number[] {
+  const plausibleYears = dataYears.filter((year) => year >= MIN_REPORT_YEAR && year <= MAX_REPORT_YEAR);
+  const startYear = Math.min(toYear(startDate, annualYear), annualYear, ...plausibleYears);
+  const endYear = Math.max(toYear(endDate, annualYear), annualYear, ...plausibleYears, startYear);
   const years: number[] = [];
 
-  for (let year = startYear; year <= endYear; year += 1) {
+  for (let year = startYear; year <= endYear && years.length < MAX_TIMELINE_YEARS; year += 1) {
     years.push(year);
   }
 
-  return years.slice(0, 6);
+  return years;
 }
 
 function splitAmountEvenly(total: number, parts: number): number[] {
-  if (parts <= 0) return [];
-  const base = Math.floor(total / parts);
-  let remainder = total - base * parts;
-  return Array.from({ length: parts }, () => {
-    const extra = remainder > 0 ? 1 : 0;
-    remainder = Math.max(0, remainder - 1);
-    return base + extra;
-  });
+  return apportion(total, Array.from({ length: Math.max(parts, 0) }, () => 1));
+}
+
+// Largest-remainder rounding, so the parts always add up to exactly `total`.
+function apportion(total: number, weights: number[]): number[] {
+  const weightSum = weights.reduce((sum, weight) => sum + Math.max(weight, 0), 0);
+  if (weights.length === 0) return [];
+  if (weightSum <= 0) return apportion(total, weights.map(() => 1));
+
+  const exact = weights.map((weight) => (Math.max(weight, 0) / weightSum) * total);
+  const floors = exact.map(Math.floor);
+  let remainder = total - floors.reduce((sum, value) => sum + value, 0);
+  const order = exact
+    .map((value, index) => ({ index, fraction: value - Math.floor(value) }))
+    .sort((a, b) => b.fraction - a.fraction || a.index - b.index);
+
+  for (const { index } of order) {
+    if (remainder <= 0) break;
+    floors[index] += 1;
+    remainder -= 1;
+  }
+
+  return floors;
+}
+
+function toQuarterTuple(values: number[]): [number, number, number, number] {
+  return [values[0] ?? 0, values[1] ?? 0, values[2] ?? 0, values[3] ?? 0];
 }
 
 function buildQuarterAmounts(total: number, notes: ReportBudgetImportNotes | null): [number, number, number, number] {
   const raw = [
-    Math.round(notes?.quarters?.q1 ?? 0),
-    Math.round(notes?.quarters?.q2 ?? 0),
-    Math.round(notes?.quarters?.q3 ?? 0),
-    Math.round(notes?.quarters?.q4 ?? 0),
-  ];
-  const rawSum = raw.reduce((sum, value) => sum + value, 0);
+    notes?.quarters?.q1 ?? 0,
+    notes?.quarters?.q2 ?? 0,
+    notes?.quarters?.q3 ?? 0,
+    notes?.quarters?.q4 ?? 0,
+  ].map((value) => (Number.isFinite(value) ? Math.max(value, 0) : 0));
 
-  if (rawSum <= 0) {
-    const equal = splitAmountEvenly(total, 4);
-    return [equal[0] ?? 0, equal[1] ?? 0, equal[2] ?? 0, equal[3] ?? 0];
-  }
+  return toQuarterTuple(apportion(total, raw.some((value) => value > 0) ? raw : [1, 1, 1, 1]));
+}
 
-  const ratioBased = raw.map((value, index) => {
-    if (index === raw.length - 1) return 0;
-    return Math.round((value / rawSum) * total);
-  });
-  const assigned = ratioBased.reduce((sum, value) => sum + value, 0);
-
-  return [
-    ratioBased[0] ?? 0,
-    ratioBased[1] ?? 0,
-    ratioBased[2] ?? 0,
-    Math.max(0, total - assigned),
-  ];
+// The allocation's stored quarters are what users edit in the portal; import notes are only the original plan.
+function quarterAmountsForAllocation(
+  plannedAmount: number,
+  allocation: { q1Amount?: number | null; q2Amount?: number | null; q3Amount?: number | null; q4Amount?: number | null },
+  notes: ReportBudgetImportNotes | null
+): [number, number, number, number] {
+  const stored = [allocation.q1Amount ?? 0, allocation.q2Amount ?? 0, allocation.q3Amount ?? 0, allocation.q4Amount ?? 0];
+  const storedSum = stored.reduce((sum, value) => sum + value, 0);
+  if (storedSum <= 0) return buildQuarterAmounts(plannedAmount, notes);
+  if (storedSum > plannedAmount) return toQuarterTuple(apportion(plannedAmount, stored));
+  return toQuarterTuple(stored);
 }
 
 function expandQuarterAmountsToMonths(quarterAmounts: [number, number, number, number]): number[] {
@@ -431,7 +457,7 @@ function normalizeFundingFacility(value: string | null | undefined): ReportingFu
   return "unspecified";
 }
 
-function getYearlyTotals(notes: ReportBudgetImportNotes | null, annualYear: number, fallbackAmount: number) {
+function getYearlyTotals(notes: ReportBudgetImportNotes | null, annualYear: number, plannedAmount: number) {
   const entries = Array.isArray(notes?.yearlyTotals) ? notes.yearlyTotals : [];
   const normalized = entries
     .map((entry) => ({
@@ -443,19 +469,24 @@ function getYearlyTotals(notes: ReportBudgetImportNotes | null, annualYear: numb
     .filter((entry) => entry.year && entry.plannedAmount && entry.plannedAmount > 0);
 
   if (normalized.length > 0) {
-    return normalized.map((entry) => ({
+    // The allocation amount may have been edited since import, so the yearly split is rescaled to it.
+    const yearlyAmounts = apportion(plannedAmount, normalized.map((entry) => entry.plannedAmount!));
+    const isMultiYear = normalized.length > 1;
+    return normalized.map((entry, index) => ({
       year: entry.year!,
-      plannedAmount: entry.plannedAmount!,
-      quantity: entry.quantity,
+      plannedAmount: yearlyAmounts[index] ?? 0,
+      quantity: entry.quantity ?? (isMultiYear ? null : notes?.unitCount ? Math.round(notes.unitCount) : null),
       unitCost: entry.unitCost,
+      isMultiYear,
     }));
   }
 
   return [{
     year: notes?.year && Number.isFinite(notes.year) ? Math.round(notes.year) : annualYear,
-    plannedAmount: fallbackAmount,
+    plannedAmount,
     quantity: notes?.unitCount && Number.isFinite(notes.unitCount) ? Math.round(notes.unitCount) : null,
     unitCost: notes?.unitCost && Number.isFinite(notes.unitCost) ? Math.round(notes.unitCost) : null,
+    isMultiYear: false,
   }];
 }
 
@@ -512,15 +543,23 @@ function buildDerivedNodes(
   const fallbackLead = stripEmpty(projectRecord.reportingProfile?.leadAgency) ?? projectRecord.manager.firstName + " " + projectRecord.manager.lastName;
   const fallbackPartner = stripEmpty(projectRecord.reportingProfile?.implementingPartner);
 
+  const allocationIds = new Set(projectRecord.budgetAllocations.map((allocation) => allocation.id));
+  const taskByAllocationId = new Map(
+    projectRecord.tasks
+      .filter((task) => task.budgetAllocationId && allocationIds.has(task.budgetAllocationId))
+      .map((task) => [task.budgetAllocationId!, task])
+  );
+  const leafCountByActivity = new Map<string, number>();
+
   const rootId = `derived-outcome-${projectRecord.id}`;
   nodes.push({
     id: rootId,
     parentId: null,
     type: "outcome",
-    code: "OP1",
+    code: "OC1",
     title: projectRecord.name,
     description: projectRecord.description,
-    indicatorCode: "OP1",
+    indicatorCode: "OC1",
     indicatorLabel: buildIndicatorLabel(projectRecord.name, "programme"),
     baselineValue: 0,
     targetValue: 100,
@@ -621,14 +660,17 @@ function buildDerivedNodes(
         comment: noteComment,
         executionRate: null,
         sortOrder: nodes.length,
-        sourceBudgetAllocationId: allocation.id,
+        sourceBudgetAllocationId: null,
         source: "derived",
       });
     }
 
+    const leafNumber = (leafCountByActivity.get(activityKey) ?? 0) + 1;
+    leafCountByActivity.set(activityKey, leafNumber);
     const leafCode = stripEmpty(notes?.rowCode) && stripEmpty(notes?.rowCode) !== activityCode
       ? stripEmpty(notes?.rowCode)!
-      : `${activityCode}.${allocationIndex + 1}`;
+      : `${activityCode}.${leafNumber}`;
+    const linkedTask = taskByAllocationId.get(allocation.id);
 
     nodes.push({
       id: `derived-sub-activity-${allocation.id}`,
@@ -654,14 +696,18 @@ function buildDerivedNodes(
       comment: noteComment ?? (notes?.template === "AGRA_WRF_BUDGET_DETAIL" ? `Derived from ${notes.sourceSheet ?? "imported budget"} row ${notes.sourceRow ?? "?"}` : null),
       executionRate: null,
       sortOrder: nodes.length,
+      taskId: linkedTask?.id ?? null,
       sourceBudgetAllocationId: allocation.id,
       source: "derived",
     });
   });
 
   const representedTaskIds = new Set(nodes.map((node) => node.taskId).filter(Boolean));
-  projectRecord.tasks.forEach((task, taskIndex) => {
+  let taskNumber = 0;
+  projectRecord.tasks.forEach((task) => {
     if (representedTaskIds.has(task.id)) return;
+    const taskIndex = taskNumber;
+    taskNumber += 1;
 
     nodes.push({
       id: `derived-task-${task.id}`,
@@ -703,15 +749,24 @@ function mergeNodes(
 
   const seenBudgetAllocationIds = new Set(explicitNodes.map((node) => node.sourceBudgetAllocationId).filter(Boolean));
   const seenTaskIds = new Set(explicitNodes.map((node) => node.taskId).filter(Boolean));
-  const extras = derivedNodes.filter((node) => {
-    const isSyntheticAncestor = !node.sourceBudgetAllocationId && !node.taskId;
-    if (isSyntheticAncestor) return false;
-    if (node.sourceBudgetAllocationId && seenBudgetAllocationIds.has(node.sourceBudgetAllocationId)) return false;
-    if (node.taskId && seenTaskIds.has(node.taskId)) return false;
-    return true;
-  });
+  const derivedById = new Map(derivedNodes.map((node) => [node.id, node]));
+  const keptIds = new Set<string>();
 
-  return [...explicitNodes, ...extras];
+  for (const node of derivedNodes) {
+    const isSource = Boolean(node.sourceBudgetAllocationId || node.taskId);
+    if (!isSource) continue;
+    if (node.sourceBudgetAllocationId && seenBudgetAllocationIds.has(node.sourceBudgetAllocationId)) continue;
+    if (node.taskId && seenTaskIds.has(node.taskId)) continue;
+
+    // Keep the derived ancestors of an uncovered row so it stays under its own output/activity.
+    let current: CanonicalReportingNode | undefined = node;
+    while (current && !keptIds.has(current.id)) {
+      keptIds.add(current.id);
+      current = current.parentId ? derivedById.get(current.parentId) : undefined;
+    }
+  }
+
+  return [...explicitNodes, ...derivedNodes.filter((node) => keptIds.has(node.id))];
 }
 
 function findResultIdForAllocation(nodes: CanonicalReportingNode[], allocationId: string | null | undefined): string | null {
@@ -729,7 +784,7 @@ function buildDerivedBudgetLines(
     const notes = parseNotes(allocation.notes);
     const yearlyTotals = getYearlyTotals(notes, annualYear, allocation.plannedAmount);
     const resultId = findResultIdForAllocation(nodes, allocation.id);
-    const accountCode = stripEmpty(notes?.accountCode) ?? stripEmpty(notes?.rowCode) ?? stripEmpty(notes?.categoryCode);
+    const accountCode = stripEmpty(notes?.accountCode) ?? stripEmpty(notes?.rowCode);
     const accountTitle = stripEmpty(notes?.accountTitle) ?? stripEmpty(notes?.categoryName) ?? stripEmpty(notes?.parentActivityName);
     const lineDescription = stripEmpty(notes?.description) ?? allocation.activityName;
     const fundingFacility = normalizeFundingFacility(notes?.fundingFacility);
@@ -743,11 +798,11 @@ function buildDerivedBudgetLines(
           : null);
 
     return yearlyTotals.map((entry, yearIndex) => {
-      const quarterAmounts = yearlyTotals.length === 1
-        ? buildQuarterAmounts(entry.plannedAmount, notes)
-        : buildQuarterAmounts(entry.plannedAmount, null);
+      const quarterAmounts = entry.isMultiYear
+        ? buildQuarterAmounts(entry.plannedAmount, null)
+        : quarterAmountsForAllocation(entry.plannedAmount, allocation, notes);
       const monthAmounts = expandQuarterAmountsToMonths(quarterAmounts);
-      const quantity = entry.quantity ?? (notes?.unitCount ? Math.round(notes.unitCount) : null);
+      const quantity = entry.quantity;
       const unitCost = entry.unitCost
         ?? (notes?.unitCost ? Math.round(notes.unitCost) : quantity && quantity > 0 ? Math.round(entry.plannedAmount / quantity) : entry.plannedAmount);
 
@@ -852,6 +907,7 @@ function buildDerivedTransactions(
       currency: stripEmpty(projectRecord.reportingProfile?.currency) ?? "ETB",
       occurredAt: expenditure.expenditureDate,
       notes: expenditure.description,
+      sourceExpenditureId: expenditure.id,
       source: "derived" as const,
     };
   });
@@ -870,6 +926,7 @@ function buildDerivedTransactions(
         currency: stripEmpty(projectRecord.reportingProfile?.currency) ?? "ETB",
         occurredAt: disbursement.disbursedAt,
         notes: disbursement.notes,
+        sourceDisbursementId: disbursement.id,
         source: "derived" as const,
       };
     });
@@ -883,24 +940,51 @@ function mergeTransactions(
 ): CanonicalTransaction[] {
   if (explicitTransactions.length === 0) return derivedTransactions;
 
-  const buildTransactionMergeKey = (transaction: CanonicalTransaction) =>
-    [
-      transaction.transactionType,
-      transaction.amount,
-      transaction.occurredAt.toISOString(),
-      transaction.donorId ?? "",
-      transaction.budgetLineId ?? "",
-      transaction.resultId ?? "",
-    ].join(":");
-
-  const seenKeys = new Set(
-    explicitTransactions.map(buildTransactionMergeKey)
-  );
+  const coveredExpenditureIds = new Set(explicitTransactions.map((t) => t.sourceExpenditureId).filter(Boolean));
+  const coveredDisbursementIds = new Set(explicitTransactions.map((t) => t.sourceDisbursementId).filter(Boolean));
 
   return [
     ...explicitTransactions,
-    ...derivedTransactions.filter((transaction) => !seenKeys.has(buildTransactionMergeKey(transaction))),
+    ...derivedTransactions.filter((transaction) =>
+      !(transaction.sourceExpenditureId && coveredExpenditureIds.has(transaction.sourceExpenditureId))
+      && !(transaction.sourceDisbursementId && coveredDisbursementIds.has(transaction.sourceDisbursementId))
+    ),
   ];
+}
+
+function applyActuals(
+  nodes: CanonicalReportingNode[],
+  budgetLines: CanonicalBudgetLine[],
+  transactions: CanonicalTransaction[]
+) {
+  const spentByLine = new Map<string, number>();
+  for (const transaction of transactions) {
+    if (transaction.transactionType !== "expenditure" || !transaction.budgetLineId) continue;
+    spentByLine.set(transaction.budgetLineId, (spentByLine.get(transaction.budgetLineId) ?? 0) + transaction.amount);
+  }
+
+  for (const line of budgetLines) {
+    if (line.source === "derived") {
+      line.actualAmount = spentByLine.get(line.id) ?? 0;
+    }
+  }
+
+  const totalsByResult = new Map<string, { planned: number; actual: number }>();
+  for (const line of budgetLines) {
+    if (!line.resultId) continue;
+    const totals = totalsByResult.get(line.resultId) ?? { planned: 0, actual: 0 };
+    totals.planned += line.plannedAmount;
+    totals.actual += line.actualAmount;
+    totalsByResult.set(line.resultId, totals);
+  }
+
+  for (const node of nodes) {
+    if (node.source !== "derived" || !node.sourceBudgetAllocationId) continue;
+    const totals = totalsByResult.get(node.id);
+    if (totals && totals.planned > 0) {
+      node.executionRate = Math.round((totals.actual / totals.planned) * 100);
+    }
+  }
 }
 
 function buildPreview(
@@ -914,9 +998,11 @@ function buildPreview(
   const missingFields: string[] = [];
   const warnings: string[] = [];
 
-  if (!stripEmpty(data.profile.country)) missingFields.push("Country");
-  if (!data.profile.reportingStartDate) missingFields.push("Reporting start date");
-  if (!data.profile.reportingEndDate) warnings.push("Reporting end date is missing, so the timeline uses a default six-year window.");
+  if (template !== "agra-budget-breakdown") {
+    if (!stripEmpty(data.profile.country)) missingFields.push("Country");
+    if (!data.profile.reportingStartDate) missingFields.push("Reporting start date");
+    if (!data.profile.reportingEndDate) warnings.push("Reporting end date is missing, so the timeline ends at the last year with budget data.");
+  }
 
   if (template === "eif-cpd-annex") {
     if (!nodes.some((node) => node.type === "output")) missingFields.push("At least one output/result row");
@@ -962,8 +1048,8 @@ function buildPreview(
     if (budgetLines.length === 0) missingFields.push("Budget lines");
   }
 
-  if (transactions.length === 0) {
-    warnings.push("No normalized reporting transactions are stored yet; actuals are being backfilled from expenditures and disbursements only.");
+  if (!transactions.some((transaction) => transaction.transactionType === "expenditure")) {
+    warnings.push("No expenditures are recorded yet, so actual spending and execution rates will show as zero.");
   }
 
   const score = Math.max(0, Math.min(100, 100 - missingFields.length * 18 - warnings.length * 5));
@@ -1004,14 +1090,8 @@ export async function getReportingTemplateData(
 
   const annualYear = requestedAnnualYear
     ?? projectRecord.reportingProfile?.annualYear
-    ?? projectRecord.startDate?.getFullYear()
-    ?? new Date().getFullYear();
-
-  const years = buildTimelineYears(
-    projectRecord.reportingProfile?.reportingStartDate ?? projectRecord.startDate,
-    projectRecord.reportingProfile?.reportingEndDate ?? projectRecord.endDate,
-    annualYear
-  );
+    ?? projectRecord.startDate?.getUTCFullYear()
+    ?? new Date().getUTCFullYear();
 
   const explicitNodes = projectRecord.reportingResults.map(mapStoredNode);
   const derivedNodes = buildDerivedNodes(projectRecord, annualYear);
@@ -1020,18 +1100,19 @@ export async function getReportingTemplateData(
   const explicitBudgetLines: CanonicalBudgetLine[] = projectRecord.reportingBudgetLines.map((line) => {
     const metadata = asRecord(line.metadata);
     const storedQuarterAmounts = Array.isArray(metadata?.quarterAmounts) ? metadata.quarterAmounts as unknown[] : null;
-    const quarterAmounts = storedQuarterAmounts
-      ? [
-          Number(storedQuarterAmounts[0] ?? 0),
-          Number(storedQuarterAmounts[1] ?? 0),
-          Number(storedQuarterAmounts[2] ?? 0),
-          Number(storedQuarterAmounts[3] ?? 0),
-        ] as [number, number, number, number]
-      : buildQuarterAmounts(line.plannedAmount, null);
     const storedMonthAmounts = Array.isArray(metadata?.monthAmounts) ? metadata.monthAmounts as unknown[] : null;
+    const singleMonth = line.month && line.month >= 1 && line.month <= 12 ? line.month : null;
+    const singleQuarter = singleMonth ? Math.ceil(singleMonth / 3) : line.quarter && line.quarter >= 1 && line.quarter <= 4 ? line.quarter : null;
+    const quarterAmounts: [number, number, number, number] = storedQuarterAmounts
+      ? toQuarterTuple(storedQuarterAmounts.map((value) => Number(value ?? 0)))
+      : singleQuarter
+        ? toQuarterTuple([1, 2, 3, 4].map((quarter) => (quarter === singleQuarter ? line.plannedAmount : 0)))
+        : buildQuarterAmounts(line.plannedAmount, null);
     const monthAmounts = storedMonthAmounts
       ? Array.from({ length: 12 }, (_, index) => Number(storedMonthAmounts[index] ?? 0))
-      : expandQuarterAmountsToMonths(quarterAmounts);
+      : singleMonth
+        ? Array.from({ length: 12 }, (_, index) => (index + 1 === singleMonth ? line.plannedAmount : 0))
+        : expandQuarterAmountsToMonths(quarterAmounts);
 
     return {
       id: line.id,
@@ -1074,10 +1155,20 @@ export async function getReportingTemplateData(
     currency: transaction.currency,
     occurredAt: transaction.occurredAt,
     notes: transaction.notes,
+    sourceExpenditureId: transaction.sourceExpenditureId,
+    sourceDisbursementId: transaction.sourceDisbursementId,
     source: "explicit",
   }));
   const derivedTransactions = buildDerivedTransactions(projectRecord, budgetLines, nodes);
   const transactions = mergeTransactions(explicitTransactions, derivedTransactions);
+  applyActuals(nodes, budgetLines, transactions);
+
+  const years = buildTimelineYears(
+    projectRecord.reportingProfile?.reportingStartDate ?? projectRecord.startDate,
+    projectRecord.reportingProfile?.reportingEndDate ?? projectRecord.endDate,
+    annualYear,
+    budgetLines.map((line) => line.year)
+  );
 
   const donors = projectRecord.projectDonors.length > 0
     ? projectRecord.projectDonors.map((link) => ({

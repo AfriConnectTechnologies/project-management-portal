@@ -1,13 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db, budgetAllocations, disbursementLogs, expenditures, projects } from "@/db";
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { desc, eq, inArray } from "drizzle-orm";
 import { getSession } from "@/lib/auth";
 import { canAccessProject, getAccessibleProjectIds } from "@/lib/rbac";
-
-function toPercent(numerator: number, denominator: number): number {
-  if (denominator <= 0) return 0;
-  return Math.round((numerator / denominator) * 100);
-}
+import { isUuid } from "@/lib/validation";
+import { resolvePlannedBudget, toPercent } from "@/lib/reports/metrics";
 
 export async function GET(request: NextRequest) {
   try {
@@ -18,6 +15,10 @@ export async function GET(request: NextRequest) {
 
     const { searchParams } = new URL(request.url);
     const projectId = searchParams.get("projectId");
+    if (projectId && !isUuid(projectId)) {
+      return NextResponse.json({ error: "Invalid projectId" }, { status: 400 });
+    }
+
     const accessibleProjectIds = await getAccessibleProjectIds(session.user);
 
     if (projectId) {
@@ -34,6 +35,7 @@ export async function GET(request: NextRequest) {
           plannedBudget: 0,
           spentAmount: 0,
           disbursedAmount: 0,
+          receivedAmount: 0,
           totalTasks: 0,
           completedTasks: 0,
           weightedProgress: 0,
@@ -62,10 +64,10 @@ export async function GET(request: NextRequest) {
         : undefined;
 
     const disbursementScope = projectId
-      ? and(eq(disbursementLogs.projectId, projectId), eq(disbursementLogs.direction, "outward"))
+      ? eq(disbursementLogs.projectId, projectId)
       : accessibleProjectIds
-        ? and(inArray(disbursementLogs.projectId, accessibleProjectIds), eq(disbursementLogs.direction, "outward"))
-        : eq(disbursementLogs.direction, "outward");
+        ? inArray(disbursementLogs.projectId, accessibleProjectIds)
+        : undefined;
 
     const projectRows = await db.query.projects.findMany({
       where: projectScope,
@@ -89,12 +91,13 @@ export async function GET(request: NextRequest) {
 
     const disbursementRows = await db.query.disbursementLogs.findMany({
       where: disbursementScope,
-      columns: { projectId: true, amount: true },
+      columns: { projectId: true, amount: true, direction: true },
     });
 
     const plannedByProject = new Map<string, number>();
     const spentByProject = new Map<string, number>();
     const disbursedByProject = new Map<string, number>();
+    const receivedByProject = new Map<string, number>();
 
     for (const row of budgetRows) {
       plannedByProject.set(row.projectId, (plannedByProject.get(row.projectId) ?? 0) + row.plannedAmount);
@@ -105,7 +108,8 @@ export async function GET(request: NextRequest) {
     }
 
     for (const row of disbursementRows) {
-      disbursedByProject.set(row.projectId, (disbursedByProject.get(row.projectId) ?? 0) + row.amount);
+      const target = row.direction === "inward" ? receivedByProject : disbursedByProject;
+      target.set(row.projectId, (target.get(row.projectId) ?? 0) + row.amount);
     }
 
     const comparison = projectRows.map((project) => {
@@ -114,10 +118,10 @@ export async function GET(request: NextRequest) {
       const totalProgress = project.tasks.reduce((sum, task) => sum + (task.progress ?? 0), 0);
       const physicalPerformance = totalTasks > 0 ? Math.round(totalProgress / totalTasks) : 0;
 
-      const plannedFromAllocations = plannedByProject.get(project.id) ?? 0;
-      const plannedBudget = plannedFromAllocations > 0 ? plannedFromAllocations : (project.totalBudget ?? 0);
+      const plannedBudget = resolvePlannedBudget(project.totalBudget, plannedByProject.get(project.id) ?? 0);
       const spentAmount = spentByProject.get(project.id) ?? 0;
       const disbursedAmount = disbursedByProject.get(project.id) ?? 0;
+      const receivedAmount = receivedByProject.get(project.id) ?? 0;
       const financialPerformance = toPercent(spentAmount, plannedBudget);
       const variance = financialPerformance - physicalPerformance;
 
@@ -134,6 +138,7 @@ export async function GET(request: NextRequest) {
         plannedBudget,
         spentAmount,
         disbursedAmount,
+        receivedAmount,
         totalTasks,
         completedTasks,
         physicalPerformance,
@@ -148,6 +153,7 @@ export async function GET(request: NextRequest) {
         acc.plannedBudget += row.plannedBudget;
         acc.spentAmount += row.spentAmount;
         acc.disbursedAmount += row.disbursedAmount;
+        acc.receivedAmount += row.receivedAmount;
         acc.totalTasks += row.totalTasks;
         acc.completedTasks += row.completedTasks;
         acc.weightedProgress += row.physicalPerformance * row.totalTasks;
@@ -157,6 +163,7 @@ export async function GET(request: NextRequest) {
         plannedBudget: 0,
         spentAmount: 0,
         disbursedAmount: 0,
+        receivedAmount: 0,
         totalTasks: 0,
         completedTasks: 0,
         weightedProgress: 0,

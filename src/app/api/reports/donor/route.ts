@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth";
+import { canAccessDonor, getAccessibleProjectIds } from "@/lib/rbac";
 import { getDonorReportData } from "@/lib/reports/data";
 import { renderDonorReportPdf } from "@/lib/reports/pdf";
 import { renderDonorReportExcel } from "@/lib/reports/excel";
+import { contentDisposition, isUuid, toFilenameSegment } from "@/lib/reports/http";
 
 export async function GET(request: NextRequest) {
   try {
@@ -18,13 +20,17 @@ export async function GET(request: NextRequest) {
     if (!donorId) {
       return NextResponse.json({ error: "donorId is required" }, { status: 400 });
     }
+    if (!isUuid(donorId) || !(await canAccessDonor(session.user, donorId))) {
+      return NextResponse.json({ error: "Donor not found" }, { status: 404 });
+    }
 
-    const data = await getDonorReportData(donorId);
+    const visibleProjectIds = await getAccessibleProjectIds(session.user);
+    const data = await getDonorReportData(donorId, visibleProjectIds);
     if (!data) {
       return NextResponse.json({ error: "Donor not found" }, { status: 404 });
     }
 
-    const safeName = data.donor.name.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const baseName = `donor-report-${toFilenameSegment(data.donor.name)}`;
 
     if (format === "excel") {
       const buffer = await renderDonorReportExcel(data);
@@ -32,7 +38,7 @@ export async function GET(request: NextRequest) {
         status: 200,
         headers: {
           "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-          "Content-Disposition": `attachment; filename="donor-report-${safeName}.xlsx"`,
+          "Content-Disposition": contentDisposition(`${baseName}.xlsx`),
         },
       });
     }
@@ -42,7 +48,7 @@ export async function GET(request: NextRequest) {
       status: 200,
       headers: {
         "Content-Type": "application/pdf",
-        "Content-Disposition": `attachment; filename="donor-report-${safeName}.pdf"`,
+        "Content-Disposition": contentDisposition(`${baseName}.pdf`),
       },
     });
   } catch (error) {

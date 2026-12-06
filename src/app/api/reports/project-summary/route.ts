@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth";
+import { canAccessProject } from "@/lib/rbac";
 import { getProjectSummaryData } from "@/lib/reports/data";
 import { renderProjectSummaryPdf } from "@/lib/reports/pdf";
 import { renderProjectSummaryExcel } from "@/lib/reports/excel";
+import { contentDisposition, isUuid, toFilenameSegment } from "@/lib/reports/http";
 
 export async function GET(request: NextRequest) {
   try {
@@ -18,13 +20,16 @@ export async function GET(request: NextRequest) {
     if (!projectId) {
       return NextResponse.json({ error: "projectId is required" }, { status: 400 });
     }
+    if (!isUuid(projectId) || !(await canAccessProject(session.user, projectId))) {
+      return NextResponse.json({ error: "Project not found" }, { status: 404 });
+    }
 
     const data = await getProjectSummaryData(projectId);
     if (!data) {
       return NextResponse.json({ error: "Project not found" }, { status: 404 });
     }
 
-    const safeName = data.project.name.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const baseName = `project-summary-${toFilenameSegment(data.project.name)}`;
 
     if (format === "excel") {
       const buffer = await renderProjectSummaryExcel(data);
@@ -32,7 +37,7 @@ export async function GET(request: NextRequest) {
         status: 200,
         headers: {
           "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-          "Content-Disposition": `attachment; filename="project-summary-${safeName}.xlsx"`,
+          "Content-Disposition": contentDisposition(`${baseName}.xlsx`),
         },
       });
     }
@@ -42,7 +47,7 @@ export async function GET(request: NextRequest) {
       status: 200,
       headers: {
         "Content-Type": "application/pdf",
-        "Content-Disposition": `attachment; filename="project-summary-${safeName}.pdf"`,
+        "Content-Disposition": contentDisposition(`${baseName}.pdf`),
       },
     });
   } catch (error) {

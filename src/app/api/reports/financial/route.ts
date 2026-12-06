@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth";
+import { canAccessProject, getAccessibleProjectIds } from "@/lib/rbac";
 import { getFinancialReportData } from "@/lib/reports/data";
 import { renderFinancialReportPdf } from "@/lib/reports/pdf";
 import { renderFinancialReportExcel } from "@/lib/reports/excel";
+import { contentDisposition, isUuid } from "@/lib/reports/http";
 
 export async function GET(request: NextRequest) {
   try {
@@ -12,12 +14,17 @@ export async function GET(request: NextRequest) {
     }
 
     const { searchParams } = new URL(request.url);
-    const projectId = searchParams.get("projectId") ?? undefined;
+    const projectId = searchParams.get("projectId") || undefined;
     const format = searchParams.get("format") ?? "pdf";
 
-    const data = await getFinancialReportData(projectId);
+    if (projectId && (!isUuid(projectId) || !(await canAccessProject(session.user, projectId)))) {
+      return NextResponse.json({ error: "Project not found" }, { status: 404 });
+    }
 
-    const fileName = projectId ? `financial-report-project` : `financial-report-portfolio`;
+    const visibleProjectIds = await getAccessibleProjectIds(session.user);
+    const data = await getFinancialReportData(visibleProjectIds, projectId);
+
+    const fileName = projectId ? "financial-report-project" : "financial-report-portfolio";
 
     if (format === "excel") {
       const buffer = await renderFinancialReportExcel(data);
@@ -25,7 +32,7 @@ export async function GET(request: NextRequest) {
         status: 200,
         headers: {
           "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-          "Content-Disposition": `attachment; filename="${fileName}.xlsx"`,
+          "Content-Disposition": contentDisposition(`${fileName}.xlsx`),
         },
       });
     }
@@ -35,7 +42,7 @@ export async function GET(request: NextRequest) {
       status: 200,
       headers: {
         "Content-Type": "application/pdf",
-        "Content-Disposition": `attachment; filename="${fileName}.pdf"`,
+        "Content-Disposition": contentDisposition(`${fileName}.pdf`),
       },
     });
   } catch (error) {

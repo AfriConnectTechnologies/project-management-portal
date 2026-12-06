@@ -4,19 +4,14 @@ import {
   projects,
   milestones,
   tasks,
-  projectMembers,
   budgetAllocations,
   expenditures,
   disbursementLogs,
   donors,
   projectDonors,
 } from "@/db/schema";
-import { eq, desc, and, inArray } from "drizzle-orm";
-
-function toPercent(numerator: number, denominator: number): number {
-  if (denominator <= 0) return 0;
-  return Math.round((numerator / denominator) * 100);
-}
+import { eq, desc, asc, and, inArray, type AnyColumn, type SQL } from "drizzle-orm";
+import { resolvePlannedBudget, toPercent } from "./metrics";
 
 // ---------- Project Summary ----------
 
@@ -61,7 +56,7 @@ export async function getProjectSummaryData(projectId: string): Promise<ProjectS
       },
       milestones: {
         columns: { title: true, status: true, dueDate: true, completedAt: true },
-        orderBy: [desc(milestones.order)],
+        orderBy: [asc(milestones.order), asc(milestones.createdAt)],
       },
       tasks: {
         columns: { title: true, status: true, priority: true, progress: true, dueDate: true },
@@ -103,14 +98,38 @@ export async function getProjectSummaryData(projectId: string): Promise<ProjectS
   };
 }
 
+function sumByProject<T extends { projectId: string; amount: number }>(rows: T[]): Map<string, number> {
+  const totals = new Map<string, number>();
+  for (const row of rows) {
+    totals.set(row.projectId, (totals.get(row.projectId) ?? 0) + row.amount);
+  }
+  return totals;
+}
+
+function physicalPerformanceOf(projectTasks: { progress: number | null }[]): number {
+  if (projectTasks.length === 0) return 0;
+  const totalProgress = projectTasks.reduce((sum, task) => sum + (task.progress ?? 0), 0);
+  return Math.round(totalProgress / projectTasks.length);
+}
+
+function withinProjects(
+  column: AnyColumn,
+  projectIds: string[] | null,
+): SQL | undefined {
+  return projectIds === null ? undefined : inArray(column, projectIds);
+}
+
 // ---------- Financial Report ----------
 
 export type FinancialProjectRow = {
   projectId: string;
   projectName: string;
+  totalBudget: number;
+  allocatedAmount: number;
   plannedBudget: number;
   spentAmount: number;
   disbursedAmount: number;
+  receivedAmount: number;
   totalTasks: number;
   completedTasks: number;
   physicalPerformance: number;
@@ -123,8 +142,10 @@ export type FinancialReportData = {
   rows: FinancialProjectRow[];
   totals: {
     plannedBudget: number;
+    allocatedAmount: number;
     spentAmount: number;
     disbursedAmount: number;
+    receivedAmount: number;
     totalTasks: number;
     completedTasks: number;
     physicalPerformance: number;
@@ -135,7 +156,7 @@ export type FinancialReportData = {
     plannedAmount: number;
     projectName: string;
   }[];
-  recentExpenditures: {
+  expenditures: {
     activityName: string | null;
     amount: number;
     expenditureDate: Date;
@@ -144,65 +165,62 @@ export type FinancialReportData = {
   generatedAt: Date;
 };
 
-export async function getFinancialReportData(projectId?: string): Promise<FinancialReportData> {
-  const projectRows = await db.query.projects.findMany({
-    where: projectId ? eq(projects.id, projectId) : undefined,
-    with: {
-      tasks: {
-        columns: { id: true, status: true, progress: true },
+export async function getFinancialReportData(
+  visibleProjectIds: string[] | null,
+  projectId?: string,
+): Promise<FinancialReportData> {
+  const projectIds = projectId
+    ? (visibleProjectIds === null || visibleProjectIds.includes(projectId) ? [projectId] : [])
+    : visibleProjectIds;
+
+  const [projectRows, budgetRows, expenditureRows, disbursementRows] = await Promise.all([
+    db.query.projects.findMany({
+      where: withinProjects(projects.id, projectIds),
+      with: {
+        tasks: {
+          columns: { id: true, status: true, progress: true },
+        },
       },
-    },
-    orderBy: [desc(projects.createdAt)],
-  });
+      orderBy: [desc(projects.createdAt)],
+    }),
+    db.query.budgetAllocations.findMany({
+      where: withinProjects(budgetAllocations.projectId, projectIds),
+      columns: { projectId: true, plannedAmount: true, activityName: true },
+      with: {
+        project: { columns: { name: true } },
+      },
+      orderBy: [asc(budgetAllocations.createdAt)],
+    }),
+    db.query.expenditures.findMany({
+      where: withinProjects(expenditures.projectId, projectIds),
+      columns: { projectId: true, amount: true, activityName: true, expenditureDate: true },
+      with: {
+        project: { columns: { name: true } },
+      },
+      orderBy: [desc(expenditures.expenditureDate)],
+    }),
+    db.query.disbursementLogs.findMany({
+      where: withinProjects(disbursementLogs.projectId, projectIds),
+      columns: { projectId: true, amount: true, direction: true },
+    }),
+  ]);
 
-  const budgetRows = await db.query.budgetAllocations.findMany({
-    where: projectId ? eq(budgetAllocations.projectId, projectId) : undefined,
-    columns: { projectId: true, plannedAmount: true, activityName: true },
-    with: {
-      project: { columns: { name: true } },
-    },
-  });
-
-  const expenditureRows = await db.query.expenditures.findMany({
-    where: projectId ? eq(expenditures.projectId, projectId) : undefined,
-    columns: { projectId: true, amount: true, activityName: true, expenditureDate: true },
-    with: {
-      project: { columns: { name: true } },
-    },
-    orderBy: [desc(expenditures.expenditureDate)],
-  });
-
-  const disbursementRows = await db.query.disbursementLogs.findMany({
-    where: projectId
-      ? and(eq(disbursementLogs.projectId, projectId), eq(disbursementLogs.direction, "outward"))
-      : eq(disbursementLogs.direction, "outward"),
-    columns: { projectId: true, amount: true },
-  });
-
-  const plannedByProject = new Map<string, number>();
-  const spentByProject = new Map<string, number>();
-  const disbursedByProject = new Map<string, number>();
-
+  const allocatedByProject = new Map<string, number>();
   for (const row of budgetRows) {
-    plannedByProject.set(row.projectId, (plannedByProject.get(row.projectId) ?? 0) + row.plannedAmount);
+    allocatedByProject.set(row.projectId, (allocatedByProject.get(row.projectId) ?? 0) + row.plannedAmount);
   }
-  for (const row of expenditureRows) {
-    spentByProject.set(row.projectId, (spentByProject.get(row.projectId) ?? 0) + row.amount);
-  }
-  for (const row of disbursementRows) {
-    disbursedByProject.set(row.projectId, (disbursedByProject.get(row.projectId) ?? 0) + row.amount);
-  }
+  const spentByProject = sumByProject(expenditureRows);
+  const disbursedByProject = sumByProject(disbursementRows.filter((row) => row.direction === "outward"));
+  const receivedByProject = sumByProject(disbursementRows.filter((row) => row.direction === "inward"));
 
   const rows: FinancialProjectRow[] = projectRows.map((project) => {
     const totalTasks = project.tasks.length;
     const completedTasks = project.tasks.filter((t) => t.status === "completed").length;
-    const totalProgress = project.tasks.reduce((sum, t) => sum + (t.progress ?? 0), 0);
-    const physicalPerformance = totalTasks > 0 ? Math.round(totalProgress / totalTasks) : 0;
+    const physicalPerformance = physicalPerformanceOf(project.tasks);
 
-    const plannedFromAllocations = plannedByProject.get(project.id) ?? 0;
-    const plannedBudget = plannedFromAllocations > 0 ? plannedFromAllocations : (project.totalBudget ?? 0);
+    const allocatedAmount = allocatedByProject.get(project.id) ?? 0;
+    const plannedBudget = resolvePlannedBudget(project.totalBudget, allocatedAmount);
     const spentAmount = spentByProject.get(project.id) ?? 0;
-    const disbursedAmount = disbursedByProject.get(project.id) ?? 0;
     const financialPerformance = toPercent(spentAmount, plannedBudget);
     const variance = financialPerformance - physicalPerformance;
 
@@ -213,9 +231,12 @@ export async function getFinancialReportData(projectId?: string): Promise<Financ
     return {
       projectId: project.id,
       projectName: project.name,
+      totalBudget: project.totalBudget ?? 0,
+      allocatedAmount,
       plannedBudget,
       spentAmount,
-      disbursedAmount,
+      disbursedAmount: disbursedByProject.get(project.id) ?? 0,
+      receivedAmount: receivedByProject.get(project.id) ?? 0,
       totalTasks,
       completedTasks,
       physicalPerformance,
@@ -228,21 +249,34 @@ export async function getFinancialReportData(projectId?: string): Promise<Financ
   const totals = rows.reduce(
     (acc, row) => {
       acc.plannedBudget += row.plannedBudget;
+      acc.allocatedAmount += row.allocatedAmount;
       acc.spentAmount += row.spentAmount;
       acc.disbursedAmount += row.disbursedAmount;
+      acc.receivedAmount += row.receivedAmount;
       acc.totalTasks += row.totalTasks;
       acc.completedTasks += row.completedTasks;
       acc.weightedProgress += row.physicalPerformance * row.totalTasks;
       return acc;
     },
-    { plannedBudget: 0, spentAmount: 0, disbursedAmount: 0, totalTasks: 0, completedTasks: 0, weightedProgress: 0 },
+    {
+      plannedBudget: 0,
+      allocatedAmount: 0,
+      spentAmount: 0,
+      disbursedAmount: 0,
+      receivedAmount: 0,
+      totalTasks: 0,
+      completedTasks: 0,
+      weightedProgress: 0,
+    },
   );
+
+  const { weightedProgress, ...summedTotals } = totals;
 
   return {
     rows,
     totals: {
-      ...totals,
-      physicalPerformance: totals.totalTasks > 0 ? Math.round(totals.weightedProgress / totals.totalTasks) : 0,
+      ...summedTotals,
+      physicalPerformance: totals.totalTasks > 0 ? Math.round(weightedProgress / totals.totalTasks) : 0,
       financialPerformance: toPercent(totals.spentAmount, totals.plannedBudget),
     },
     budgetLines: budgetRows.map((b) => ({
@@ -250,7 +284,7 @@ export async function getFinancialReportData(projectId?: string): Promise<Financ
       plannedAmount: b.plannedAmount,
       projectName: b.project?.name ?? "Unknown",
     })),
-    recentExpenditures: expenditureRows.slice(0, 50).map((e) => ({
+    expenditures: expenditureRows.map((e) => ({
       activityName: e.activityName,
       amount: e.amount,
       expenditureDate: e.expenditureDate,
@@ -267,10 +301,12 @@ export type DonorReportProject = {
   projectName: string;
   status: string;
   plannedBudget: number;
-  spentAmount: number;
-  disbursedAmount: number;
+  projectSpentAmount: number;
+  donorSpentAmount: number;
+  receivedAmount: number;
   physicalPerformance: number;
   financialPerformance: number;
+  sharedWithOtherDonors: boolean;
 };
 
 export type DonorReportData = {
@@ -285,13 +321,17 @@ export type DonorReportData = {
   projects: DonorReportProject[];
   totals: {
     plannedBudget: number;
-    spentAmount: number;
-    disbursedAmount: number;
+    projectSpentAmount: number;
+    donorSpentAmount: number;
+    receivedAmount: number;
   };
   generatedAt: Date;
 };
 
-export async function getDonorReportData(donorId: string): Promise<DonorReportData | null> {
+export async function getDonorReportData(
+  donorId: string,
+  visibleProjectIds: string[] | null,
+): Promise<DonorReportData | null> {
   const donor = await db.query.donors.findFirst({
     where: eq(donors.id, donorId),
     columns: { id: true, name: true, type: true, contactPerson: true, email: true, phone: true },
@@ -299,86 +339,110 @@ export async function getDonorReportData(donorId: string): Promise<DonorReportDa
 
   if (!donor) return null;
 
-  const linkedProjects = await db.query.projectDonors.findMany({
-    where: eq(projectDonors.donorId, donorId),
-    with: {
-      project: {
-        with: {
-          tasks: { columns: { id: true, status: true, progress: true } },
-        },
+  const [linkRows, directProjectRows] = await Promise.all([
+    db.query.projectDonors.findMany({
+      where: eq(projectDonors.donorId, donorId),
+      columns: { projectId: true },
+    }),
+    db.query.projects.findMany({
+      where: eq(projects.donorId, donorId),
+      columns: { id: true },
+    }),
+  ]);
+
+  const projectIds = Array.from(new Set([
+    ...linkRows.map((row) => row.projectId),
+    ...directProjectRows.map((row) => row.id),
+  ])).filter((id) => visibleProjectIds === null || visibleProjectIds.includes(id));
+
+  const emptyTotals = { plannedBudget: 0, projectSpentAmount: 0, donorSpentAmount: 0, receivedAmount: 0 };
+  if (projectIds.length === 0) {
+    return { donor, projects: [], totals: emptyTotals, generatedAt: new Date() };
+  }
+
+  const [projectRows, allLinks, allBudgets, allExpenses, allReceipts] = await Promise.all([
+    db.query.projects.findMany({
+      where: inArray(projects.id, projectIds),
+      columns: { id: true, name: true, status: true, totalBudget: true, donorId: true },
+      with: {
+        tasks: { columns: { progress: true } },
       },
-    },
-  });
+      orderBy: [asc(projects.name)],
+    }),
+    db.query.projectDonors.findMany({
+      where: inArray(projectDonors.projectId, projectIds),
+      columns: { projectId: true, donorId: true },
+    }),
+    db.query.budgetAllocations.findMany({
+      where: inArray(budgetAllocations.projectId, projectIds),
+      columns: { projectId: true, plannedAmount: true },
+    }),
+    db.query.expenditures.findMany({
+      where: inArray(expenditures.projectId, projectIds),
+      columns: { projectId: true, amount: true, donorId: true },
+    }),
+    db.query.disbursementLogs.findMany({
+      where: and(
+        eq(disbursementLogs.donorId, donorId),
+        inArray(disbursementLogs.projectId, projectIds),
+        eq(disbursementLogs.direction, "inward"),
+      ),
+      columns: { projectId: true, amount: true },
+    }),
+  ]);
 
-  const projectIds = linkedProjects.map((lp) => lp.project.id);
+  const donorsByProject = new Map<string, Set<string>>();
+  for (const link of allLinks) {
+    const set = donorsByProject.get(link.projectId) ?? new Set<string>();
+    set.add(link.donorId);
+    donorsByProject.set(link.projectId, set);
+  }
+  for (const project of projectRows) {
+    if (!project.donorId) continue;
+    const set = donorsByProject.get(project.id) ?? new Set<string>();
+    set.add(project.donorId);
+    donorsByProject.set(project.id, set);
+  }
 
-  const allBudgets = projectIds.length > 0
-    ? await db.query.budgetAllocations.findMany({
-        where: inArray(budgetAllocations.projectId, projectIds),
-        columns: { projectId: true, plannedAmount: true },
-      })
-    : [];
-  const allExpenses = projectIds.length > 0
-    ? await db.query.expenditures.findMany({
-        where: inArray(expenditures.projectId, projectIds),
-        columns: { projectId: true, amount: true },
-      })
-    : [];
-  const allDisbursements = projectIds.length > 0
-    ? await db.query.disbursementLogs.findMany({
-        where: and(
-          eq(disbursementLogs.donorId, donorId),
-          inArray(disbursementLogs.projectId, projectIds),
-          eq(disbursementLogs.direction, "outward"),
-        ),
-        columns: { projectId: true, amount: true },
-      })
-    : [];
-
-  const plannedMap = new Map<string, number>();
-  const spentMap = new Map<string, number>();
-  const disbursedMap = new Map<string, number>();
-
+  const allocatedMap = new Map<string, number>();
   for (const b of allBudgets) {
-    plannedMap.set(b.projectId, (plannedMap.get(b.projectId) ?? 0) + b.plannedAmount);
+    allocatedMap.set(b.projectId, (allocatedMap.get(b.projectId) ?? 0) + b.plannedAmount);
   }
-  for (const e of allExpenses) {
-    spentMap.set(e.projectId, (spentMap.get(e.projectId) ?? 0) + e.amount);
-  }
-  for (const d of allDisbursements) {
-    disbursedMap.set(d.projectId, (disbursedMap.get(d.projectId) ?? 0) + d.amount);
-  }
+  const projectSpentMap = sumByProject(allExpenses);
+  const receivedMap = sumByProject(allReceipts);
 
-  const donorProjects: DonorReportProject[] = linkedProjects.map((lp) => {
-    const project = lp.project;
-    const totalTasks = project.tasks.length;
-    const totalProgress = project.tasks.reduce((sum, t) => sum + (t.progress ?? 0), 0);
-    const physicalPerformance = totalTasks > 0 ? Math.round(totalProgress / totalTasks) : 0;
-    const plannedFromAlloc = plannedMap.get(project.id) ?? 0;
-    const plannedBudget = plannedFromAlloc > 0 ? plannedFromAlloc : (project.totalBudget ?? 0);
-    const spentAmount = spentMap.get(project.id) ?? 0;
-    const disbursedAmount = disbursedMap.get(project.id) ?? 0;
+  const donorProjects: DonorReportProject[] = projectRows.map((project) => {
+    const sharedWithOtherDonors = (donorsByProject.get(project.id)?.size ?? 1) > 1;
+    const plannedBudget = resolvePlannedBudget(project.totalBudget, allocatedMap.get(project.id) ?? 0);
+    const projectSpentAmount = projectSpentMap.get(project.id) ?? 0;
+    // Untagged spending is only attributable to this donor when it is the project's sole funder.
+    const donorSpentAmount = allExpenses
+      .filter((e) => e.projectId === project.id && (e.donorId === donorId || (!e.donorId && !sharedWithOtherDonors)))
+      .reduce((sum, e) => sum + e.amount, 0);
 
     return {
       projectId: project.id,
       projectName: project.name,
       status: project.status,
       plannedBudget,
-      spentAmount,
-      disbursedAmount,
-      physicalPerformance,
-      financialPerformance: toPercent(spentAmount, plannedBudget),
+      projectSpentAmount,
+      donorSpentAmount,
+      receivedAmount: receivedMap.get(project.id) ?? 0,
+      physicalPerformance: physicalPerformanceOf(project.tasks),
+      financialPerformance: toPercent(projectSpentAmount, plannedBudget),
+      sharedWithOtherDonors,
     };
   });
 
   const totals = donorProjects.reduce(
     (acc, p) => {
       acc.plannedBudget += p.plannedBudget;
-      acc.spentAmount += p.spentAmount;
-      acc.disbursedAmount += p.disbursedAmount;
+      acc.projectSpentAmount += p.projectSpentAmount;
+      acc.donorSpentAmount += p.donorSpentAmount;
+      acc.receivedAmount += p.receivedAmount;
       return acc;
     },
-    { plannedBudget: 0, spentAmount: 0, disbursedAmount: 0 },
+    { ...emptyTotals },
   );
 
   return { donor, projects: donorProjects, totals, generatedAt: new Date() };

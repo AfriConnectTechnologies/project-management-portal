@@ -56,7 +56,8 @@ export default function ReportsPage() {
   const [projectId, setProjectId] = useState("");
   const [donorId, setDonorId] = useState("");
   const [scope, setScope] = useState<TemplateScope>("full-package");
-  const [annualYear, setAnnualYear] = useState(String(new Date().getFullYear()));
+  const [annualYear, setAnnualYear] = useState("");
+  const [defaultAnnualYear, setDefaultAnnualYear] = useState<number | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [donors, setDonors] = useState<Donor[]>([]);
   const [generating, setGenerating] = useState(false);
@@ -125,14 +126,8 @@ export default function ReportsPage() {
     }
 
     const trimmedAnnualYear = annualYear.trim();
-    if (!trimmedAnnualYear) {
-      setPreview(null);
-      setPreviewError(null);
-      return;
-    }
-
     const annualYearNumber = Number(trimmedAnnualYear);
-    if (!Number.isFinite(annualYearNumber)) {
+    if (trimmedAnnualYear && !Number.isFinite(annualYearNumber)) {
       setPreview(null);
       return;
     }
@@ -161,6 +156,7 @@ export default function ReportsPage() {
       .then((payload) => {
         if (!cancelled) {
           setPreview(payload.preview ?? null);
+          setDefaultAnnualYear(typeof payload.annualYear === "number" ? payload.annualYear : null);
         }
       })
       .catch((err) => {
@@ -197,7 +193,9 @@ export default function ReportsPage() {
           setError(t("reports.error_select_project"));
           return;
         }
-        url = `/api/reports/template?projectId=${projectId}&template=${reportType}&scope=${scope}&annualYear=${annualYear}&format=excel`;
+        const templateParams = new URLSearchParams({ projectId, template: reportType, scope, format: "excel" });
+        if (annualYear.trim()) templateParams.set("annualYear", annualYear.trim());
+        url = `/api/reports/template?${templateParams.toString()}`;
       } else {
         if (!donorId) {
           setError(t("reports.error_select_donor"));
@@ -214,8 +212,10 @@ export default function ReportsPage() {
 
       const blob = await res.blob();
       const disposition = res.headers.get("Content-Disposition") ?? "";
-      const filenameMatch = disposition.match(/filename="?([^"]+)"?/);
-      const filename = filenameMatch?.[1] ?? `report.${format === "excel" ? "xlsx" : "pdf"}`;
+      const encodedFilename = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+      const plainFilename = disposition.match(/filename="?([^";]+)"?/)?.[1];
+      const filename = (encodedFilename ? decodeURIComponent(encodedFilename) : plainFilename)
+        ?? `report.${format === "excel" ? "xlsx" : "pdf"}`;
 
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
@@ -367,7 +367,7 @@ export default function ReportsPage() {
                   inputMode="numeric"
                   value={annualYear}
                   onChange={(event) => setAnnualYear(event.target.value)}
-                  placeholder="2026"
+                  placeholder={defaultAnnualYear ? String(defaultAnnualYear) : ""}
                 />
               </div>
             </>

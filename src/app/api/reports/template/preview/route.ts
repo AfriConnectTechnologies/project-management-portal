@@ -2,9 +2,17 @@ import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth";
 import { getReportingTemplateData, type ReportingTemplateId, type ReportingTemplateScope } from "@/lib/reports/template-data";
 import { canAccessProject } from "@/lib/rbac";
+import { isUuid } from "@/lib/reports/http";
 
-const TEMPLATE_IDS = new Set<ReportingTemplateId>(["agra-budget-breakdown", "eif-cpd-annex", "ppg-boost"]);
-const SCOPES = new Set<ReportingTemplateScope>(["full-package", "workplan-only", "budget-only", "working-doc", "cost-build-up"]);
+const SCOPES_BY_TEMPLATE: Record<ReportingTemplateId, readonly ReportingTemplateScope[]> = {
+  "agra-budget-breakdown": ["budget-only"],
+  "eif-cpd-annex": ["full-package", "workplan-only", "budget-only"],
+  "ppg-boost": ["full-package", "working-doc", "cost-build-up"],
+};
+
+function isTemplateId(value: string | null): value is ReportingTemplateId {
+  return value !== null && Object.hasOwn(SCOPES_BY_TEMPLATE, value);
+}
 
 export async function GET(request: NextRequest) {
   try {
@@ -16,24 +24,24 @@ export async function GET(request: NextRequest) {
     const { searchParams } = new URL(request.url);
     const projectId = searchParams.get("projectId");
     const template = searchParams.get("template");
-    const scope = searchParams.get("scope") ?? "full-package";
     const annualYearParam = searchParams.get("annualYear");
 
     if (!projectId) {
       return NextResponse.json({ error: "projectId is required" }, { status: 400 });
     }
 
-    const hasAccess = await canAccessProject(session.user, projectId);
-    if (!hasAccess) {
-      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    if (!isUuid(projectId) || !(await canAccessProject(session.user, projectId))) {
+      return NextResponse.json({ error: "Project not found" }, { status: 404 });
     }
 
-    if (!template || !TEMPLATE_IDS.has(template as ReportingTemplateId)) {
+    if (!isTemplateId(template)) {
       return NextResponse.json({ error: "template must be one of agra-budget-breakdown, eif-cpd-annex, or ppg-boost" }, { status: 400 });
     }
 
-    if (!SCOPES.has(scope as ReportingTemplateScope)) {
-      return NextResponse.json({ error: "Invalid reporting scope" }, { status: 400 });
+    const allowedScopes = SCOPES_BY_TEMPLATE[template];
+    const scope = (searchParams.get("scope") ?? allowedScopes[0]) as ReportingTemplateScope;
+    if (!allowedScopes.includes(scope)) {
+      return NextResponse.json({ error: `scope must be one of ${allowedScopes.join(", ")} for this template` }, { status: 400 });
     }
 
     const annualYear = annualYearParam ? Number(annualYearParam) : undefined;
@@ -41,7 +49,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: "annualYear must be a valid year" }, { status: 400 });
     }
 
-    const data = await getReportingTemplateData(projectId, template as ReportingTemplateId, scope as ReportingTemplateScope, annualYear);
+    const data = await getReportingTemplateData(projectId, template, scope, annualYear);
     if (!data) {
       return NextResponse.json({ error: "Project not found" }, { status: 404 });
     }

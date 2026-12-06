@@ -1,6 +1,27 @@
 import "server-only";
+import fs from "node:fs";
+import path from "node:path";
 import PDFDocument from "pdfkit";
 import type { ProjectSummaryData, FinancialReportData, DonorReportData } from "./data";
+
+const FONT_DIR = path.join(process.cwd(), "src", "lib", "reports", "fonts");
+const BODY_FONT_FILE = path.join(FONT_DIR, "NotoSansEthiopic-Regular.ttf");
+const BOLD_FONT_FILE = path.join(FONT_DIR, "NotoSansEthiopic-Bold.ttf");
+
+// The PDF standard fonts (Helvetica) have no Ethiopic glyphs, so Amharic names would print as garbage.
+const hasEmbeddedFonts = fs.existsSync(BODY_FONT_FILE) && fs.existsSync(BOLD_FONT_FILE);
+const BODY = hasEmbeddedFonts ? "Body" : "Helvetica";
+const BOLD = hasEmbeddedFonts ? "Bold" : "Helvetica-Bold";
+
+function createDocument(options: PDFKit.PDFDocumentOptions): PDFKit.PDFDocument {
+  const doc = new PDFDocument(options);
+  if (hasEmbeddedFonts) {
+    doc.registerFont(BODY, BODY_FONT_FILE);
+    doc.registerFont(BOLD, BOLD_FONT_FILE);
+  }
+  doc.font(BODY);
+  return doc;
+}
 
 function formatCurrency(amount: number): string {
   return `ETB ${amount.toLocaleString("en-US")}`;
@@ -8,7 +29,11 @@ function formatCurrency(amount: number): string {
 
 function formatDate(date: Date | null): string {
   if (!date) return "N/A";
-  return new Date(date).toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" });
+  return new Date(date).toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric", timeZone: "UTC" });
+}
+
+function humanize(value: string): string {
+  return value.replace(/_/g, " ");
 }
 
 function pdfToBuffer(doc: PDFKit.PDFDocument): Promise<Buffer> {
@@ -35,9 +60,9 @@ function ensurePageSpace(doc: PDFKit.PDFDocument, minHeight = 72) {
 
 function addHeader(doc: PDFKit.PDFDocument, title: string, subtitle?: string) {
   resetCursor(doc, doc.page.margins.top);
-  doc.fontSize(20).font("Helvetica-Bold").text(title, { align: "center" });
+  doc.fontSize(20).font(BOLD).text(title, { align: "center" });
   if (subtitle) {
-    doc.moveDown(0.3).fontSize(10).font("Helvetica").fillColor("#666666").text(subtitle, { align: "center" });
+    doc.moveDown(0.3).fontSize(10).font(BODY).fillColor("#666666").text(subtitle, { align: "center" });
   }
   doc.fillColor("#000000").moveDown(0.5);
   doc.moveTo(doc.page.margins.left, doc.y).lineTo(doc.page.width - doc.page.margins.right, doc.y).stroke("#cccccc");
@@ -46,26 +71,26 @@ function addHeader(doc: PDFKit.PDFDocument, title: string, subtitle?: string) {
 }
 
 function addSectionTitle(doc: PDFKit.PDFDocument, title: string) {
+  ensurePageSpace(doc, 48);
   resetCursor(doc);
-  doc.fontSize(14).font("Helvetica-Bold").text(title);
+  doc.fontSize(14).font(BOLD).text(title);
   doc.moveDown(0.4);
 }
 
 function addKeyValue(doc: PDFKit.PDFDocument, key: string, value: string) {
   resetCursor(doc);
-  doc.fontSize(10).font("Helvetica-Bold").text(`${key}: `, { continued: true }).font("Helvetica").text(value);
+  doc.fontSize(10).font(BOLD).text(`${key}: `, { continued: true }).font(BODY).text(value);
 }
 
 // ---------- Project Summary PDF ----------
 
 export async function renderProjectSummaryPdf(data: ProjectSummaryData): Promise<Buffer> {
-  const doc = new PDFDocument({ size: "A4", margin: 50 });
+  const doc = createDocument({ size: "A4", margin: 50 });
 
   addHeader(doc, data.project.name, `Project Summary Report — Generated ${formatDate(data.generatedAt)}`);
 
-  // Project Info
   addSectionTitle(doc, "Project Information");
-  addKeyValue(doc, "Status", data.project.status.replace(/_/g, " ").toUpperCase());
+  addKeyValue(doc, "Status", humanize(data.project.status).toUpperCase());
   addKeyValue(doc, "Manager", data.manager ? `${data.manager.firstName} ${data.manager.lastName}` : "N/A");
   addKeyValue(doc, "Budget", data.project.totalBudget ? formatCurrency(data.project.totalBudget) : "N/A");
   addKeyValue(doc, "Start Date", formatDate(data.project.startDate));
@@ -76,50 +101,42 @@ export async function renderProjectSummaryPdf(data: ProjectSummaryData): Promise
   }
   doc.moveDown(0.8);
 
-  // Milestones
   addSectionTitle(doc, `Milestones (${data.milestones.length})`);
   if (data.milestones.length === 0) {
-    doc.fontSize(10).font("Helvetica").text("No milestones defined.");
+    doc.fontSize(10).font(BODY).text("No milestones defined.");
   } else {
     for (const m of data.milestones) {
-      doc.fontSize(10).font("Helvetica-Bold").text(`• ${m.title}`, { continued: true })
-        .font("Helvetica").text(`  —  ${m.status} | Due: ${formatDate(m.dueDate)}`);
+      doc.fontSize(10).font(BOLD).text(`• ${m.title}`, { continued: true })
+        .font(BODY).text(`  —  ${humanize(m.status)} | Due: ${formatDate(m.dueDate)}`);
     }
   }
   doc.moveDown(0.8);
 
-  // Tasks
   addSectionTitle(doc, `Tasks (${data.tasks.length})`);
   if (data.tasks.length === 0) {
-    doc.fontSize(10).font("Helvetica").text("No tasks created.");
+    doc.fontSize(10).font(BODY).text("No tasks created.");
   } else {
     const completed = data.tasks.filter((t) => t.status === "completed").length;
-    const avgProgress = data.tasks.length > 0
-      ? Math.round(data.tasks.reduce((s, t) => s + t.progress, 0) / data.tasks.length)
-      : 0;
-    doc.fontSize(10).font("Helvetica")
+    const avgProgress = Math.round(data.tasks.reduce((s, t) => s + t.progress, 0) / data.tasks.length);
+    doc.fontSize(10).font(BODY)
       .text(`Completed: ${completed}/${data.tasks.length} | Average Progress: ${avgProgress}%`);
     doc.moveDown(0.3);
 
-    for (const t of data.tasks.slice(0, 30)) {
+    for (const t of data.tasks) {
       const assignee = t.assignee ? `${t.assignee.firstName} ${t.assignee.lastName}` : "Unassigned";
-      doc.fontSize(9).font("Helvetica")
-        .text(`• ${t.title} — ${t.status} | ${t.priority} | ${t.progress}% | ${assignee} | Due: ${formatDate(t.dueDate)}`);
-    }
-    if (data.tasks.length > 30) {
-      doc.fontSize(9).font("Helvetica").text(`... and ${data.tasks.length - 30} more tasks`);
+      doc.fontSize(9).font(BODY)
+        .text(`• ${t.title} — ${humanize(t.status)} | ${t.priority} | ${t.progress}% | ${assignee} | Due: ${formatDate(t.dueDate)}`);
     }
   }
   doc.moveDown(0.8);
 
-  // Team
   addSectionTitle(doc, `Team Members (${data.members.length})`);
   if (data.members.length === 0) {
-    doc.fontSize(10).font("Helvetica").text("No team members assigned.");
+    doc.fontSize(10).font(BODY).text("No team members assigned.");
   } else {
     for (const m of data.members) {
-      doc.fontSize(10).font("Helvetica")
-        .text(`• ${m.user.firstName} ${m.user.lastName} (${m.user.email}) — ${m.role}`);
+      doc.fontSize(10).font(BODY)
+        .text(`• ${m.user.firstName} ${m.user.lastName} (${m.user.email}) — ${humanize(m.role)}`);
     }
   }
 
@@ -129,9 +146,9 @@ export async function renderProjectSummaryPdf(data: ProjectSummaryData): Promise
 // ---------- Financial Report PDF ----------
 
 export async function renderFinancialReportPdf(data: FinancialReportData): Promise<Buffer> {
-  const doc = new PDFDocument({ size: "A4", layout: "landscape", margin: 40 });
-  const tableHeaders = ["Project", "Planned", "Spent", "Disbursed", "Physical%", "Financial%", "Variance%", "Status"];
-  const colWidths = [180, 90, 90, 90, 70, 70, 70, 60];
+  const doc = createDocument({ size: "A4", layout: "landscape", margin: 40 });
+  const tableHeaders = ["Project", "Planned", "Spent", "Disbursed", "Received", "Physical%", "Financial%", "Variance%", "Status"];
+  const colWidths = [150, 84, 84, 84, 84, 58, 62, 62, 90];
   const cellPaddingX = 6;
   const cellPaddingY = 6;
   const tableWidth = colWidths.reduce((sum, width) => sum + width, 0);
@@ -142,7 +159,7 @@ export async function renderFinancialReportPdf(data: FinancialReportData): Promi
     const startY = doc.y;
     let x = startX;
 
-    doc.font("Helvetica-Bold").fontSize(8).fillColor("#000000");
+    doc.font(BOLD).fontSize(8).fillColor("#000000");
     for (let i = 0; i < tableHeaders.length; i++) {
       doc.text(tableHeaders[i], x + cellPaddingX, startY + cellPaddingY, {
         width: colWidths[i] - cellPaddingX * 2,
@@ -163,35 +180,38 @@ export async function renderFinancialReportPdf(data: FinancialReportData): Promi
 
   addHeader(doc, "Financial Performance Report", `Generated ${formatDate(data.generatedAt)}`);
 
-  // Portfolio totals
   addSectionTitle(doc, "Portfolio Summary");
-  doc.fontSize(10).font("Helvetica");
   addKeyValue(doc, "Planned Budget", formatCurrency(data.totals.plannedBudget));
+  addKeyValue(doc, "Allocated to Budget Lines", formatCurrency(data.totals.allocatedAmount));
   addKeyValue(doc, "Spent Amount", formatCurrency(data.totals.spentAmount));
-  addKeyValue(doc, "Disbursed Amount", formatCurrency(data.totals.disbursedAmount));
+  addKeyValue(doc, "Disbursed to Activities", formatCurrency(data.totals.disbursedAmount));
+  addKeyValue(doc, "Received from Donors", formatCurrency(data.totals.receivedAmount));
   addKeyValue(doc, "Physical Performance", `${data.totals.physicalPerformance}%`);
   addKeyValue(doc, "Financial Performance", `${data.totals.financialPerformance}%`);
   addKeyValue(doc, "Tasks", `${data.totals.completedTasks} completed / ${data.totals.totalTasks} total`);
   doc.moveDown(0.8);
 
-  // Per-project table
   addSectionTitle(doc, "Project Breakdown");
-  drawFinancialTableHeader();
+  if (data.rows.length === 0) {
+    doc.fontSize(10).font(BODY).text("No projects available.");
+  } else {
+    drawFinancialTableHeader();
+  }
 
-  doc.font("Helvetica").fontSize(8).fillColor("#000000");
   for (const row of data.rows) {
-    const name = row.projectName.length > 28 ? `${row.projectName.slice(0, 28)}...` : row.projectName;
     const cells = [
-      name,
+      row.projectName,
       formatCurrency(row.plannedBudget),
       formatCurrency(row.spentAmount),
       formatCurrency(row.disbursedAmount),
+      formatCurrency(row.receivedAmount),
       `${row.physicalPerformance}%`,
       `${row.financialPerformance}%`,
       `${row.variance > 0 ? "+" : ""}${row.variance}%`,
-      row.status.replace(/_/g, " "),
+      humanize(row.status),
     ];
 
+    doc.font(BODY).fontSize(8).fillColor("#000000");
     const textHeight = cells.reduce((maxHeight, cell, index) => {
       const cellHeight = doc.heightOfString(cell, {
         width: colWidths[index] - cellPaddingX * 2,
@@ -206,6 +226,7 @@ export async function renderFinancialReportPdf(data: FinancialReportData): Promi
       resetCursor(doc, doc.page.margins.top);
       addSectionTitle(doc, "Project Breakdown (continued)");
       drawFinancialTableHeader();
+      doc.font(BODY).fontSize(8).fillColor("#000000");
     }
 
     let x = doc.page.margins.left;
@@ -230,13 +251,12 @@ export async function renderFinancialReportPdf(data: FinancialReportData): Promi
   doc.moveDown(0.6);
   resetCursor(doc);
 
-  // Budget Lines
   if (data.budgetLines.length > 0) {
     ensurePageSpace(doc, 120);
-    addSectionTitle(doc, "Budget Allocations");
-    for (const b of data.budgetLines.slice(0, 30)) {
+    addSectionTitle(doc, `Budget Allocations (${data.budgetLines.length})`);
+    for (const b of data.budgetLines) {
       ensurePageSpace(doc, 24);
-      doc.fontSize(9).font("Helvetica")
+      doc.fontSize(9).font(BODY)
         .text(`• ${b.activityName} — ${formatCurrency(b.plannedAmount)} (${b.projectName})`);
     }
   }
@@ -247,35 +267,40 @@ export async function renderFinancialReportPdf(data: FinancialReportData): Promi
 // ---------- Donor Report PDF ----------
 
 export async function renderDonorReportPdf(data: DonorReportData): Promise<Buffer> {
-  const doc = new PDFDocument({ size: "A4", margin: 50 });
+  const doc = createDocument({ size: "A4", margin: 50 });
 
   addHeader(doc, `Donor Report: ${data.donor.name}`, `Generated ${formatDate(data.generatedAt)}`);
 
-  // Donor Info
   addSectionTitle(doc, "Donor Information");
-  addKeyValue(doc, "Type", data.donor.type);
+  addKeyValue(doc, "Type", humanize(data.donor.type));
   addKeyValue(doc, "Contact Person", data.donor.contactPerson ?? "N/A");
   addKeyValue(doc, "Email", data.donor.email ?? "N/A");
   addKeyValue(doc, "Phone", data.donor.phone ?? "N/A");
   doc.moveDown(0.5);
 
-  // Financial totals
   addSectionTitle(doc, "Financial Summary");
-  addKeyValue(doc, "Total Planned Budget (across linked projects)", formatCurrency(data.totals.plannedBudget));
-  addKeyValue(doc, "Total Spent", formatCurrency(data.totals.spentAmount));
-  addKeyValue(doc, "Total Disbursed by Donor", formatCurrency(data.totals.disbursedAmount));
+  addKeyValue(doc, "Total Planned Budget (linked projects)", formatCurrency(data.totals.plannedBudget));
+  addKeyValue(doc, "Total Spent on Linked Projects (all sources)", formatCurrency(data.totals.projectSpentAmount));
+  addKeyValue(doc, "Spent from This Donor's Funds", formatCurrency(data.totals.donorSpentAmount));
+  addKeyValue(doc, "Received from This Donor", formatCurrency(data.totals.receivedAmount));
   doc.moveDown(0.8);
 
-  // Linked projects
   addSectionTitle(doc, `Linked Projects (${data.projects.length})`);
   if (data.projects.length === 0) {
-    doc.fontSize(10).font("Helvetica").text("No projects linked to this donor.");
+    doc.fontSize(10).font(BODY).text("No projects linked to this donor.");
   } else {
     for (const p of data.projects) {
-      doc.fontSize(10).font("Helvetica-Bold").text(p.projectName);
-      doc.fontSize(9).font("Helvetica")
-        .text(`  Status: ${p.status} | Planned: ${formatCurrency(p.plannedBudget)} | Spent: ${formatCurrency(p.spentAmount)} | Disbursed: ${formatCurrency(p.disbursedAmount)}`);
+      ensurePageSpace(doc, 60);
+      doc.fontSize(10).font(BOLD).text(p.projectName);
+      doc.fontSize(9).font(BODY)
+        .text(`  Status: ${humanize(p.status)} | Planned: ${formatCurrency(p.plannedBudget)} | Project spent: ${formatCurrency(p.projectSpentAmount)}`);
+      doc.text(`  Spent from this donor: ${formatCurrency(p.donorSpentAmount)} | Received from this donor: ${formatCurrency(p.receivedAmount)}`);
       doc.text(`  Physical: ${p.physicalPerformance}% | Financial: ${p.financialPerformance}%`);
+      if (p.sharedWithOtherDonors) {
+        doc.fillColor("#666666")
+          .text("  This project has other donors; only spending tagged to this donor is counted as its share.")
+          .fillColor("#000000");
+      }
       doc.moveDown(0.4);
     }
   }

@@ -6,10 +6,11 @@ import type {
   CanonicalReportingNode,
   ReportingTemplateData,
 } from "./template-data";
+import { toFilenameSegment } from "./http";
 
 function formatDate(date: Date | null): string {
   if (!date) return "Not set";
-  return date.toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" });
+  return date.toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric", timeZone: "UTC" });
 }
 
 function styleHeaderRow(row: ExcelJS.Row) {
@@ -44,20 +45,21 @@ function buildNodeDepthMap(nodes: CanonicalReportingNode[]): Map<string, number>
   const byId = new Map(nodes.map((node) => [node.id, node]));
   const depthMap = new Map<string, number>();
 
-  function resolveDepth(node: CanonicalReportingNode): number {
+  function resolveDepth(node: CanonicalReportingNode, visiting: Set<string>): number {
     if (depthMap.has(node.id)) return depthMap.get(node.id)!;
-    if (!node.parentId) {
+    if (!node.parentId || visiting.has(node.id)) {
       depthMap.set(node.id, 0);
       return 0;
     }
 
+    visiting.add(node.id);
     const parent = byId.get(node.parentId);
-    const depth = parent ? resolveDepth(parent) + 1 : 0;
+    const depth = parent ? resolveDepth(parent, visiting) + 1 : 0;
     depthMap.set(node.id, depth);
     return depth;
   }
 
-  nodes.forEach(resolveDepth);
+  nodes.forEach((node) => resolveDepth(node, new Set()));
   return depthMap;
 }
 
@@ -65,22 +67,40 @@ function sumBudgetForNode(
   nodeId: string,
   nodeMap: Map<string, CanonicalReportingNode>,
   childrenMap: Map<string | null, CanonicalReportingNode[]>,
-  budgetLines: CanonicalBudgetLine[]
+  budgetLines: CanonicalBudgetLine[],
+  visited: Set<string> = new Set()
 ): number {
+  if (visited.has(nodeId)) return 0;
+  visited.add(nodeId);
   const ownTotal = budgetLines
     .filter((line) => line.resultId === nodeId)
     .reduce((sum, line) => sum + line.plannedAmount, 0);
   const children = childrenMap.get(nodeId) ?? [];
-  return ownTotal + children.reduce((sum, child) => sum + sumBudgetForNode(child.id, nodeMap, childrenMap, budgetLines), 0);
+  return ownTotal + children.reduce((sum, child) => sum + sumBudgetForNode(child.id, nodeMap, childrenMap, budgetLines, visited), 0);
+}
+
+function effectiveFacility(line: CanonicalBudgetLine, template: ReportingTemplateData["template"]): CanonicalBudgetLine["fundingFacility"] {
+  if (line.fundingFacility !== "unspecified") return line.fundingFacility;
+  return template === "eif-cpd-annex" ? "eif" : "other";
+}
+
+function findAncestorOfType(
+  nodeId: string | null,
+  nodeMap: Map<string, CanonicalReportingNode>,
+  type: CanonicalReportingNode["type"]
+): CanonicalReportingNode | null {
+  const visited = new Set<string>();
+  let current = nodeId ? nodeMap.get(nodeId) ?? null : null;
+  while (current && !visited.has(current.id)) {
+    if (current.type === type) return current;
+    visited.add(current.id);
+    current = current.parentId ? nodeMap.get(current.parentId) ?? null : null;
+  }
+  return null;
 }
 
 function sumFunding(lines: CanonicalBudgetLine[], facility: CanonicalBudgetLine["fundingFacility"], template: ReportingTemplateData["template"]): number {
-  return lines.reduce((sum, line) => {
-    const effectiveFacility = line.fundingFacility === "unspecified"
-      ? (template === "eif-cpd-annex" ? "eif" : "other")
-      : line.fundingFacility;
-    return effectiveFacility === facility ? sum + line.plannedAmount : sum;
-  }, 0);
+  return lines.reduce((sum, line) => (effectiveFacility(line, template) === facility ? sum + line.plannedAmount : sum), 0);
 }
 
 function linesForNode(lines: CanonicalBudgetLine[], nodeId: string | null): CanonicalBudgetLine[] {
@@ -118,9 +138,11 @@ function resolveAgraGroupNode(
 ): CanonicalReportingNode | null {
   let current = nodeId ? nodeMap.get(nodeId) ?? null : null;
   let fallback = current;
+  const visited = new Set<string>();
 
-  while (current) {
+  while (current && !visited.has(current.id)) {
     if (current.type === "output") return current;
+    visited.add(current.id);
     fallback = current;
     current = current.parentId ? nodeMap.get(current.parentId) ?? null : null;
   }
@@ -137,7 +159,7 @@ function renderAgraWorkbook(data: ReportingTemplateData): ExcelJS.Workbook {
   const grouped = new Map<string, { title: string; sortOrder: number; lines: CanonicalBudgetLine[] }>();
 
   data.budgetLines
-    .slice()
+    .filter((line) => line.year === data.annualYear)
     .sort((a, b) => a.sortOrder - b.sortOrder || a.year - b.year)
     .forEach((line, index) => {
       const groupNode = resolveAgraGroupNode(line.resultId, nodeMap);
@@ -235,7 +257,6 @@ function renderAgraWorkbook(data: ReportingTemplateData): ExcelJS.Workbook {
   sheet.getColumn(12).width = 12;
   sheet.getColumn(13).width = 12;
   sheet.views = [{ state: "frozen", ySplit: 10 }];
-  workbook.addWorksheet("Sheet1");
 
   return workbook;
 }
@@ -407,14 +428,15 @@ function renderEifWorkbook(data: ReportingTemplateData): ExcelJS.Workbook {
         if (year !== line.year) return ["", "", 0];
         return [line.quantity ?? "", line.unitCost ?? "", line.plannedAmount];
       });
+      const output = findAncestorOfType(line.resultId, nodeMap, "output");
       detailed.addRow([
-        node?.title ?? data.project.name,
+        output?.title ?? data.project.name,
         node?.code ?? "",
         node?.title ?? line.lineDescription,
         line.accountCode ?? "",
         line.accountTitle ?? "",
         line.lineDescription,
-        line.fundingFacility,
+        effectiveFacility(line, data.template),
         line.unit ?? "",
         ...yearCells,
       ]);
@@ -434,12 +456,13 @@ function renderEifWorkbook(data: ReportingTemplateData): ExcelJS.Workbook {
 
     const aggregates = new Map<string, { facility: string; code: string; title: string; years: Map<number, number>; total: number }>();
     data.budgetLines.forEach((line) => {
-      const facility = line.fundingFacility === "unspecified" ? "eif" : line.fundingFacility;
-      const key = `${facility}:${line.accountCode ?? line.accountTitle ?? line.lineDescription}`;
+      const facility = effectiveFacility(line, data.template);
+      const title = line.accountTitle ?? line.lineDescription;
+      const key = `${facility}:${line.accountCode ?? ""}:${title}`;
       const current = aggregates.get(key) ?? {
         facility,
         code: line.accountCode ?? "",
-        title: line.accountTitle ?? line.lineDescription,
+        title,
         years: new Map<number, number>(),
         total: 0,
       };
@@ -524,7 +547,7 @@ function renderPpgWorkbook(data: ReportingTemplateData): ExcelJS.Workbook {
 
   if (data.scope === "full-package" || data.scope === "cost-build-up") {
     const ethiopia = workbook.addWorksheet("PPA BOOST Ethiopia");
-    ethiopia.addRow(["No.", "Description", "Category", "Procurement approach and method", "Cost US$", "Comment"]);
+    ethiopia.addRow(["No.", "Description", "Category", "Procurement approach and method", `Cost (${data.profile.currency})`, "Comment"]);
     styleHeaderRow(ethiopia.getRow(1));
 
     data.budgetLines.forEach((line, index) => {
@@ -555,7 +578,7 @@ export async function renderReportingTemplateExcel(data: ReportingTemplateData):
 }
 
 export function buildReportingTemplateFilename(data: ReportingTemplateData): string {
-  const safeProjectName = data.project.name.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const safeProjectName = toFilenameSegment(data.project.name);
   const templateSegment = data.template === "agra-budget-breakdown"
     ? "agra-budget-breakdown"
     : data.template === "eif-cpd-annex"
