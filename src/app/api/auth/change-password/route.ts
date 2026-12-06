@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { changeUserPassword, getSession } from "@/lib/auth";
+import { changeUserPassword, createSession, getSession, setSessionCookie } from "@/lib/auth";
 
 export async function POST(request: NextRequest) {
   try {
@@ -8,7 +8,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const { currentPassword, newPassword, confirmPassword } = await request.json();
+    const { currentPassword, newPassword, confirmPassword } = await request.json().catch(() => ({}));
 
     const hasValidCurrentPassword =
       typeof currentPassword === "string" && currentPassword.trim() !== "";
@@ -27,7 +27,10 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "New passwords do not match" }, { status: 400 });
     }
 
-    await changeUserPassword(session.user.id, currentPassword, newPassword);
+    const updatedUser = await changeUserPassword(session.user.id, currentPassword, newPassword);
+    if (updatedUser) {
+      await setSessionCookie(await createSession(updatedUser));
+    }
     return NextResponse.json({ success: true });
   } catch (error) {
     if (error instanceof SyntaxError) {
@@ -40,6 +43,10 @@ export async function POST(request: NextRequest) {
         "Password must be at least 8 characters": {
           status: 400,
           message: "Password must be at least 8 characters",
+        },
+        "New password must be different from the current password": {
+          status: 400,
+          message: "New password must be different from the current password",
         },
         "User not found": { status: 404, message: "User not found" },
       };

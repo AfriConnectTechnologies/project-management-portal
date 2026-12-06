@@ -3,11 +3,13 @@ import { cookies } from "next/headers";
 import { SignJWT, jwtVerify } from "jose";
 import { db } from "@/db";
 import { profiles, users } from "@/db/schema";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import bcrypt from "bcryptjs";
 
 const SESSION_SECRET = process.env.SESSION_SECRET!;
 const COOKIE_NAME = "session";
+const OTP_PENDING_COOKIE_NAME = "otp_pending";
+const OTP_PENDING_TTL_SECONDS = 30 * 60;
 
 if (!SESSION_SECRET) {
   throw new Error("SESSION_SECRET environment variable is required");
@@ -54,8 +56,28 @@ export async function verifyPassword(password: string, hash: string): Promise<bo
   return bcrypt.compare(password, hash);
 }
 
-export async function createSession(userId: string): Promise<string> {
-  const token = await new SignJWT({ userId })
+export function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+function findUserByEmail(email: string) {
+  return db.query.users.findFirst({
+    where: sql`lower(${users.email}) = ${normalizeEmail(email)}`,
+  });
+}
+
+type SessionClaims = { userId: string; sv?: number; pwc?: boolean; purpose?: string };
+
+// sv ties the token to users.session_version so logout and password changes revoke it;
+// pwc lets the proxy block API use until a forced password change is done.
+export async function createSession(user: {
+  id: string;
+  sessionVersion: number;
+  mustChangePassword?: boolean;
+  passwordChangedAt?: Date | null;
+}): Promise<string> {
+  const mustChangePassword = Boolean(user.mustChangePassword || !user.passwordChangedAt);
+  const token = await new SignJWT({ userId: user.id, sv: user.sessionVersion, pwc: mustChangePassword })
     .setProtectedHeader({ alg: "HS256" })
     .setIssuedAt()
     .setExpirationTime("7d")
@@ -64,13 +86,60 @@ export async function createSession(userId: string): Promise<string> {
   return token;
 }
 
-export async function verifySessionToken(token: string): Promise<{ userId: string } | null> {
+export async function verifySessionToken(token: string): Promise<SessionClaims | null> {
   try {
     const { payload } = await jwtVerify(token, getSecretKey());
-    return payload as { userId: string };
+    const claims = payload as SessionClaims;
+    if (typeof claims.userId !== "string" || claims.purpose) {
+      return null;
+    }
+    return claims;
   } catch {
     return null;
   }
+}
+
+export async function revokeSessions(userId: string): Promise<number | null> {
+  const [updated] = await db
+    .update(users)
+    .set({ sessionVersion: sql`${users.sessionVersion} + 1` })
+    .where(eq(users.id, userId))
+    .returning({ sessionVersion: users.sessionVersion });
+  return updated?.sessionVersion ?? null;
+}
+
+export async function setOtpPendingCookie(userId: string): Promise<void> {
+  const token = await new SignJWT({ userId, purpose: "otp" })
+    .setProtectedHeader({ alg: "HS256" })
+    .setIssuedAt()
+    .setExpirationTime(`${OTP_PENDING_TTL_SECONDS}s`)
+    .sign(getSecretKey());
+  const cookieStore = await cookies();
+  cookieStore.set(OTP_PENDING_COOKIE_NAME, token, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "strict",
+    maxAge: OTP_PENDING_TTL_SECONDS,
+    path: "/",
+  });
+}
+
+// Only the browser that passed the password check may request or submit a one-time code.
+export async function getOtpPendingUserId(): Promise<string | null> {
+  const cookieStore = await cookies();
+  const token = cookieStore.get(OTP_PENDING_COOKIE_NAME)?.value;
+  if (!token) return null;
+  try {
+    const { payload } = await jwtVerify(token, getSecretKey());
+    return payload.purpose === "otp" && typeof payload.userId === "string" ? payload.userId : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function clearOtpPendingCookie(): Promise<void> {
+  const cookieStore = await cookies();
+  cookieStore.delete(OTP_PENDING_COOKIE_NAME);
 }
 
 export type SessionUser = Omit<typeof users.$inferSelect, "role"> & {
@@ -94,7 +163,7 @@ export async function getSession(): Promise<{ userId: string; user: SessionUser 
     where: eq(users.id, session.userId),
   });
 
-  if (!user) {
+  if (!user || !user.isActive || (session.sv ?? 0) !== user.sessionVersion) {
     return null;
   }
 
@@ -129,9 +198,8 @@ export async function createUser(
   department?: string,
   options?: { mustChangePassword?: boolean }
 ) {
-  const existingUser = await db.query.users.findFirst({
-    where: eq(users.email, email),
-  });
+  email = normalizeEmail(email);
+  const existingUser = await findUserByEmail(email);
 
   if (existingUser) {
     throw new Error("User with this email already exists");
@@ -162,22 +230,20 @@ export async function createUser(
 }
 
 export async function loginUser(email: string, password: string) {
-  const user = await db.query.users.findFirst({
-    where: eq(users.email, email),
-  });
+  const user = await findUserByEmail(email);
 
   if (!user) {
     throw new Error("Invalid credentials");
-  }
-
-  if (!user.isActive) {
-    throw new Error("Account is deactivated");
   }
 
   const isValid = await verifyPassword(password, user.passwordHash);
 
   if (!isValid) {
     throw new Error("Invalid credentials");
+  }
+
+  if (!user.isActive) {
+    throw new Error("Account is deactivated");
   }
 
   return user;
@@ -187,7 +253,7 @@ export async function changeUserPassword(
   userId: string,
   currentPassword: string,
   newPassword: string
-): Promise<void> {
+) {
   const user = await db.query.users.findFirst({
     where: eq(users.id, userId),
   });
@@ -205,14 +271,22 @@ export async function changeUserPassword(
     throw new Error("Password must be at least 8 characters");
   }
 
+  if (await verifyPassword(newPassword, user.passwordHash)) {
+    throw new Error("New password must be different from the current password");
+  }
+
   const passwordHash = await hashPassword(newPassword);
-  await db
+  const [updated] = await db
     .update(users)
     .set({
       passwordHash,
       mustChangePassword: false,
       passwordChangedAt: new Date(),
+      sessionVersion: sql`${users.sessionVersion} + 1`,
       updatedAt: new Date(),
     })
-    .where(eq(users.id, userId));
+    .where(eq(users.id, userId))
+    .returning();
+
+  return updated;
 }

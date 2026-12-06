@@ -11,47 +11,70 @@ const AUTH_ME_TIMEOUT_MS =
     ? Math.max(parsedAuthMeTimeoutMs, MIN_AUTH_ME_TIMEOUT_MS)
     : DEFAULT_AUTH_ME_TIMEOUT_MS;
 
-async function verifySessionForEdge(token: string, secret: string): Promise<{ userId: string } | null> {
+const PUBLIC_PAGE_PREFIXES = ["/login", "/verify-otp", "/donor-portal"];
+const FILE_PATH = /\.[a-z0-9]+$/i;
+
+type SessionClaims = { userId: string; pwc?: boolean; purpose?: string };
+type SessionState = "valid" | "must_change_password" | "invalid" | "unknown";
+
+async function verifySessionForEdge(token: string, secret: string): Promise<SessionClaims | null> {
   try {
     const key = new TextEncoder().encode(secret);
     const { payload } = await jwtVerify(token, key);
-    return payload as { userId: string };
+    const claims = payload as SessionClaims;
+    return typeof claims.userId === "string" && !claims.purpose ? claims : null;
   } catch {
     return null;
   }
 }
 
-async function shouldForcePasswordChange(request: NextRequest): Promise<boolean> {
-  const cookie = request.headers.get("cookie");
+// Behind a reverse proxy the public URL may be HTTPS with a certificate this process does not
+// trust, so the session check talks to the app directly on its own port.
+function internalOrigin(request: NextRequest): string {
+  const port = process.env.PORT || request.nextUrl.port || "3000";
+  return `http://127.0.0.1:${port}`;
+}
 
+async function checkSession(request: NextRequest): Promise<SessionState> {
+  const cookie = request.headers.get("cookie");
   if (!cookie) {
-    return false;
+    return "invalid";
   }
 
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), AUTH_ME_TIMEOUT_MS);
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), AUTH_ME_TIMEOUT_MS);
+    const response = await fetch(new URL("/api/auth/me", internalOrigin(request)), {
+      headers: { cookie },
+      cache: "no-store",
+      signal: controller.signal,
+    });
 
-    let response: Response;
-    try {
-      response = await fetch(new URL("/api/auth/me", request.url), {
-        headers: { cookie },
-        cache: "no-store",
-        signal: controller.signal,
-      });
-    } finally {
-      clearTimeout(timeoutId);
+    if (response.status === 401) {
+      return "invalid";
     }
-
     if (!response.ok) {
-      return true;
+      return "unknown";
     }
 
     const data = (await response.json()) as { user?: { mustChangePassword?: boolean } | null };
-    return Boolean(data.user?.mustChangePassword);
+    if (!data.user) {
+      return "invalid";
+    }
+    return data.user.mustChangePassword ? "must_change_password" : "valid";
   } catch {
-    return true;
+    return "unknown";
+  } finally {
+    clearTimeout(timeoutId);
   }
+}
+
+function redirectTo(request: NextRequest, pathname: string, clearCookie = false): NextResponse {
+  const response = NextResponse.redirect(new URL(pathname, request.url));
+  if (clearCookie) {
+    response.cookies.delete(COOKIE_NAME);
+  }
+  return response;
 }
 
 export async function proxy(request: NextRequest) {
@@ -59,47 +82,56 @@ export async function proxy(request: NextRequest) {
   const token = request.cookies.get(COOKIE_NAME)?.value;
   const secret = process.env.SESSION_SECRET;
 
-  const isAuthPage = pathname.startsWith("/login");
-  const isDashboardPage = pathname.startsWith("/dashboard");
   const isApiAuth = pathname === "/api/auth" || pathname.startsWith("/api/auth/");
   const isApiRoute = pathname === "/api" || pathname.startsWith("/api/");
-  const isDonorPortal = pathname.startsWith("/donor-portal");
+  const isPublicPage = PUBLIC_PAGE_PREFIXES.some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`));
+  const isAuthPage = pathname === "/login" || pathname.startsWith("/login/");
 
-  if (isApiAuth) {
+  if (isApiAuth || (!isApiRoute && FILE_PATH.test(pathname))) {
     return NextResponse.next();
   }
+
+  const claims = token && secret ? await verifySessionForEdge(token, secret) : null;
 
   if (isApiRoute) {
-    return NextResponse.next();
-  }
-
-  // Donor portal pages are public — no auth required
-  if (isDonorPortal) {
-    return NextResponse.next();
-  }
-
-  let session = null;
-  if (token && secret) {
-    session = await verifySessionForEdge(token, secret);
-  }
-
-  if (isAuthPage && session) {
-    return NextResponse.redirect(new URL("/dashboard", request.url));
-  }
-
-  if (isDashboardPage && !session) {
-    return NextResponse.redirect(new URL("/login", request.url));
-  }
-
-  if (session && !isAuthPage && pathname !== "/profile") {
-    const forcePasswordChange = await shouldForcePasswordChange(request);
-    if (forcePasswordChange) {
-      return NextResponse.redirect(new URL("/profile", request.url));
+    if (claims?.pwc) {
+      return NextResponse.json({ error: "Change your password before continuing" }, { status: 403 });
     }
+    return NextResponse.next();
   }
 
-  if (pathname === "/" && session) {
-    return NextResponse.redirect(new URL("/dashboard", request.url));
+  if (pathname === "/" && !claims) {
+    return NextResponse.next();
+  }
+
+  if (!claims) {
+    if (isPublicPage) {
+      return NextResponse.next();
+    }
+    return redirectTo(request, "/login", Boolean(token));
+  }
+
+  if (pathname.startsWith("/donor-portal")) {
+    return NextResponse.next();
+  }
+
+  const state = await checkSession(request);
+
+  if (state === "invalid") {
+    if (isPublicPage) {
+      const response = NextResponse.next();
+      response.cookies.delete(COOKIE_NAME);
+      return response;
+    }
+    return redirectTo(request, "/login", true);
+  }
+
+  if (state === "must_change_password" && pathname !== "/profile") {
+    return redirectTo(request, "/profile");
+  }
+
+  if (state === "valid" && (isAuthPage || pathname === "/")) {
+    return redirectTo(request, "/dashboard");
   }
 
   return NextResponse.next();

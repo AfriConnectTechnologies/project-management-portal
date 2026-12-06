@@ -1,6 +1,6 @@
 import "server-only";
 import { randomInt } from "crypto";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, isNull, lt, sql } from "drizzle-orm";
 import bcrypt from "bcryptjs";
 import { db } from "@/db";
 import { emailOutbox, otpCodes, users } from "@/db/schema";
@@ -10,6 +10,7 @@ const OTP_EXPIRY_MS = 10 * 60 * 1000;
 const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
 const OTP_HASH_ROUNDS = 10;
 const BCRYPT_HASH_PATTERN = /^\$2[aby]\$/;
+const MAX_OTP_ATTEMPTS = 5;
 
 function toEpochMs(value: Date | string | number | null | undefined): number | null {
   if (value instanceof Date) {
@@ -31,7 +32,7 @@ function toEpochMs(value: Date | string | number | null | undefined): number | n
 export class OtpError extends Error {
   constructor(
     message: string,
-    public readonly code: "invalid_code" | "expired_code" | "cooldown"
+    public readonly code: "invalid_code" | "expired_code" | "cooldown" | "too_many_attempts"
   ) {
     super(message);
   }
@@ -134,45 +135,53 @@ export async function createOtpForUser(
   }
 }
 
-export async function verifyOtp(userId: string, code: string): Promise<void> {
-  const normalizedCode = code.trim();
+export async function verifyOtp(userId: string, code: unknown): Promise<void> {
+  const normalizedCode = typeof code === "string" ? code.trim() : "";
 
   if (!/^\d{6}$/.test(normalizedCode)) {
     throw new OtpError("Invalid verification code", "invalid_code");
   }
 
+  const otp = await db.query.otpCodes.findFirst({
+    where: and(eq(otpCodes.userId, userId), eq(otpCodes.used, false)),
+    orderBy: (codes, { desc }) => [desc(codes.createdAt)],
+  });
+
+  if (!otp) {
+    throw new OtpError("This code is no longer valid. Request a new verification code.", "invalid_code");
+  }
+
+  if (!BCRYPT_HASH_PATTERN.test(otp.otpHash)) {
+    await db.update(otpCodes).set({ used: true }).where(eq(otpCodes.id, otp.id));
+    throw new OtpError("Invalid verification code", "invalid_code");
+  }
+
+  if (otp.expiresAt.getTime() < Date.now()) {
+    throw new OtpError("Verification code has expired", "expired_code");
+  }
+
+  // Claim the attempt before comparing, so parallel guesses can't exceed the limit.
+  const [claimed] = await db
+    .update(otpCodes)
+    .set({ attempts: sql`${otpCodes.attempts} + 1` })
+    .where(and(eq(otpCodes.id, otp.id), eq(otpCodes.used, false), lt(otpCodes.attempts, MAX_OTP_ATTEMPTS)))
+    .returning({ attempts: otpCodes.attempts });
+
+  if (!claimed) {
+    await db.update(otpCodes).set({ used: true }).where(eq(otpCodes.id, otp.id));
+    throw new OtpError("Too many attempts. Request a new verification code.", "too_many_attempts");
+  }
+
+  const isValid = await bcrypt.compare(normalizedCode, otp.otpHash);
+  if (!isValid) {
+    if (claimed.attempts >= MAX_OTP_ATTEMPTS) {
+      await db.update(otpCodes).set({ used: true }).where(eq(otpCodes.id, otp.id));
+      throw new OtpError("Too many attempts. Request a new verification code.", "too_many_attempts");
+    }
+    throw new OtpError("Invalid verification code", "invalid_code");
+  }
+
   await db.transaction(async (tx) => {
-    const otp = await tx.query.otpCodes.findFirst({
-      where: and(eq(otpCodes.userId, userId), eq(otpCodes.used, false)),
-      orderBy: (codes, { desc }) => [desc(codes.createdAt)],
-    });
-
-    if (!otp) {
-      throw new OtpError("Invalid verification code", "invalid_code");
-    }
-
-    if (!BCRYPT_HASH_PATTERN.test(otp.otpHash)) {
-      const invalidatedRows = await tx
-        .update(otpCodes)
-        .set({ used: true })
-        .where(and(eq(otpCodes.id, otp.id), eq(otpCodes.used, false)))
-        .returning({ id: otpCodes.id });
-
-      if (invalidatedRows.length === 0) {
-        throw new OtpError("Invalid verification code", "invalid_code");
-      }
-      throw new OtpError("Invalid verification code", "invalid_code");
-    }
-
-    const isValid = await bcrypt.compare(normalizedCode, otp.otpHash);
-    if (!isValid) {
-      throw new OtpError("Invalid verification code", "invalid_code");
-    }
-
-    if (otp.expiresAt.getTime() < Date.now()) {
-      throw new OtpError("Verification code has expired", "expired_code");
-    }
-
     const consumedRows = await tx
       .update(otpCodes)
       .set({ used: true })
