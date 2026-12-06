@@ -21,11 +21,14 @@ export const users = pgTable("users", {
   department: varchar("department", { length: 100 }),
   isActive: boolean("is_active").default(true).notNull(),
   mustChangePassword: boolean("must_change_password").default(false).notNull(),
+  sessionVersion: integer("session_version").default(0).notNull(),
   passwordChangedAt: timestamp("password_changed_at"),
   firstLoginAt: timestamp("first_login_at"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
-});
+}, (table) => ({
+  usersEmailLowerUnique: uniqueIndex("users_email_lower_key").on(sql`lower(${table.email})`),
+}));
 
 export const profiles = pgTable("profiles", {
   id: uuid("id").defaultRandom().primaryKey(),
@@ -41,6 +44,7 @@ export const otpCodes = pgTable("otp_codes", {
   otpHash: varchar("otp_hash", { length: 128 }).notNull(),
   expiresAt: timestamp("expires_at").notNull(),
   used: boolean("used").default(false).notNull(),
+  attempts: integer("attempts").default(0).notNull(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 
@@ -375,6 +379,9 @@ export const vendorQuotations = pgTable("vendor_quotations", {
     table.procurementRequestId
   ),
   vendorQuotationsRequestIdx: index("vendor_quotations_request_id_idx").on(table.procurementRequestId),
+  vendorQuotationsOneSelectedPerRequest: uniqueIndex("vendor_quotations_one_selected_per_request")
+    .on(table.procurementRequestId)
+    .where(sql`${table.isSelected}`),
   vendorQuotationsVendorIdx: index("vendor_quotations_vendor_id_idx").on(table.vendorId),
   vendorQuotationsAmountCheck: check("vendor_quotations_amount_check", sql`${table.amount} > 0`),
 }));
@@ -698,6 +705,7 @@ export const donorAccessTokens = pgTable("donor_access_tokens", {
   isRevoked: boolean("is_revoked").default(false).notNull(),
   lastAccessedAt: timestamp("last_accessed_at"),
   createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+  projectIds: jsonb("project_ids").$type<string[]>(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 
