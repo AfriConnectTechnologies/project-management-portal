@@ -13,8 +13,17 @@ import { formatCurrency as formatCurrencyUtil } from "@/lib/currency";
 
 type DisbursementDirection = "outward" | "inward";
 
-type Project = { id: string; name: string; totalBudget: number | null };
 type Donor = { id: string; name: string; type: string };
+type Project = {
+  id: string;
+  name: string;
+  totalBudget: number | null;
+  managerId: string;
+  donor?: Donor | null;
+  projectDonors?: { donor: Donor | null }[];
+};
+type FormKey = "budget" | "expenditure" | DisbursementDirection;
+type FormFeedback = { type: "error" | "warning" | "success"; text: string };
 type BudgetAllocation = {
   id: string;
   projectId: string;
@@ -66,6 +75,7 @@ type PerformanceRow = {
   plannedBudget: number;
   spentAmount: number;
   disbursedAmount: number;
+  receivedAmount: number;
   totalTasks: number;
   completedTasks: number;
   physicalPerformance: number;
@@ -78,6 +88,7 @@ type Totals = {
   plannedBudget: number;
   spentAmount: number;
   disbursedAmount: number;
+  receivedAmount: number;
   totalTasks: number;
   completedTasks: number;
   physicalPerformance: number;
@@ -166,7 +177,8 @@ function normalizeDisbursementDirection(direction: string | null | undefined): D
 export default function FinancialsPage() {
   const { t } = useTranslation();
   const [projects, setProjects] = useState<Project[]>([]);
-  const [donors, setDonors] = useState<Donor[]>([]);
+  const [currentUser, setCurrentUser] = useState<{ id: string; role: string } | null>(null);
+  const [feedback, setFeedback] = useState<Partial<Record<FormKey, FormFeedback>>>({});
   const [budgetAllocations, setBudgetAllocations] = useState<BudgetAllocation[]>([]);
   const [expenditures, setExpenditures] = useState<Expenditure[]>([]);
   const [disbursements, setDisbursements] = useState<Disbursement[]>([]);
@@ -219,10 +231,36 @@ export default function FinancialsPage() {
   }
 
   async function fetchReferenceData() {
-    const [projectsRes, donorsRes] = await Promise.all([fetch("/api/projects"), fetch("/api/donors")]);
-    const [projectsData, donorsData] = await Promise.all([projectsRes.json(), donorsRes.json()]);
+    const [projectsRes, meRes] = await Promise.all([fetch("/api/projects"), fetch("/api/auth/me", { cache: "no-store" })]);
+    const [projectsData, meData] = await Promise.all([
+      projectsRes.json().catch(() => ({})),
+      meRes.json().catch(() => ({})),
+    ]);
     setProjects(projectsData.projects || []);
-    setDonors(donorsData.donors || []);
+    setCurrentUser(meData.user ? { id: meData.user.id, role: meData.user.role } : null);
+  }
+
+  function setFormFeedback(key: FormKey, value: FormFeedback | null) {
+    setFeedback((current) => ({ ...current, [key]: value ?? undefined }));
+  }
+
+  async function readApiError(res: Response) {
+    const data = await res.json().catch(() => ({}));
+    return typeof data.error === "string" && data.error
+      ? data.error
+      : t("site.request_failed", { defaultValue: "The request failed. Please try again." });
+  }
+
+  function renderFeedback(key: FormKey) {
+    const entry = feedback[key];
+    if (!entry) return null;
+    const color =
+      entry.type === "error" ? "text-destructive" : entry.type === "warning" ? "text-amber-warm" : "text-primary";
+    return (
+      <p role={entry.type === "success" ? "status" : "alert"} className={`text-sm ${color} md:col-span-2`}>
+        {entry.text}
+      </p>
+    );
   }
 
   async function fetchFinancialData() {
@@ -270,6 +308,28 @@ export default function FinancialsPage() {
       current && projects.some((project) => project.id === current) ? current : projects[0].id
     );
   }, [projects]);
+
+  const canEdit = currentUser?.role === "admin" || currentUser?.role === "project_manager";
+  const manageableProjects = useMemo(
+    () =>
+      currentUser?.role === "admin"
+        ? projects
+        : currentUser?.role === "project_manager"
+          ? projects.filter((project) => project.managerId === currentUser.id)
+          : [],
+    [projects, currentUser]
+  );
+
+  function donorsForProject(projectId: string): Donor[] {
+    const project = projects.find((entry) => entry.id === projectId);
+    if (!project) return [];
+    const linked = new Map<string, Donor>();
+    if (project.donor) linked.set(project.donor.id, project.donor);
+    for (const link of project.projectDonors ?? []) {
+      if (link.donor) linked.set(link.donor.id, link.donor);
+    }
+    return Array.from(linked.values());
+  }
 
   const budgetAllocationsByProjectId = useMemo(() => {
     return budgetAllocations.reduce((acc, budget) => {
@@ -329,6 +389,7 @@ export default function FinancialsPage() {
   async function submitBudget(e: React.FormEvent) {
     e.preventDefault();
     setSubmitting("budget");
+    setFormFeedback("budget", null);
 
     try {
       const res = await fetch("/api/budgets", {
@@ -337,17 +398,21 @@ export default function FinancialsPage() {
         body: JSON.stringify({
           projectId: budgetForm.projectId,
           activityName: budgetForm.activityName,
-          plannedAmount: Number(budgetForm.plannedAmount),
+          plannedAmount: budgetForm.plannedAmount,
           notes: budgetForm.notes || null,
         }),
       });
 
-      if (!res.ok) throw new Error("Failed to create budget allocation");
+      if (!res.ok) {
+        setFormFeedback("budget", { type: "error", text: await readApiError(res) });
+        return;
+      }
 
       setBudgetForm({ projectId: "", activityName: "", plannedAmount: "", notes: "" });
       await fetchFinancialData();
     } catch (error) {
       console.error(error);
+      setFormFeedback("budget", { type: "error", text: t("site.request_failed", { defaultValue: "The request failed. Please try again." }) });
     } finally {
       setSubmitting(null);
     }
@@ -356,6 +421,7 @@ export default function FinancialsPage() {
   async function submitExpenditure(e: React.FormEvent) {
     e.preventDefault();
     setSubmitting("expenditure");
+    setFormFeedback("expenditure", null);
 
     try {
       const res = await fetch("/api/expenditures", {
@@ -366,13 +432,23 @@ export default function FinancialsPage() {
           donorId: expenditureForm.donorId === "none" ? null : expenditureForm.donorId,
           budgetAllocationId: expenditureForm.budgetAllocationId === "none" ? null : expenditureForm.budgetAllocationId,
           activityName: expenditureForm.activityName || null,
-          amount: Number(expenditureForm.amount),
+          amount: expenditureForm.amount,
           expenditureDate: expenditureForm.expenditureDate,
           description: expenditureForm.description || null,
         }),
       });
 
-      if (!res.ok) throw new Error("Failed to create expenditure");
+      if (!res.ok) {
+        setFormFeedback("expenditure", { type: "error", text: await readApiError(res) });
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      setFormFeedback(
+        "expenditure",
+        data.warning
+          ? { type: "warning", text: data.warning }
+          : { type: "success", text: t("site.expenditure_saved", { defaultValue: "Expenditure saved." }) }
+      );
 
       setExpenditureForm({
         projectId: "",
@@ -386,6 +462,7 @@ export default function FinancialsPage() {
       await fetchFinancialData();
     } catch (error) {
       console.error(error);
+      setFormFeedback("expenditure", { type: "error", text: t("site.request_failed", { defaultValue: "The request failed. Please try again." }) });
     } finally {
       setSubmitting(null);
     }
@@ -394,6 +471,7 @@ export default function FinancialsPage() {
   async function submitDisbursement(direction: DisbursementDirection, e: React.FormEvent) {
     e.preventDefault();
     setSubmitting(direction);
+    setFormFeedback(direction, null);
 
     const disbursementForm = disbursementForms[direction];
 
@@ -407,19 +485,23 @@ export default function FinancialsPage() {
           donorId: disbursementForm.donorId === "none" ? null : disbursementForm.donorId,
           budgetAllocationId: disbursementForm.budgetAllocationId === "none" ? null : disbursementForm.budgetAllocationId,
           activityName: disbursementForm.activityName,
-          amount: Number(disbursementForm.amount),
+          amount: disbursementForm.amount,
           disbursedAt: disbursementForm.disbursedAt,
           reference: disbursementForm.reference || null,
           notes: disbursementForm.notes || null,
         }),
       });
 
-      if (!res.ok) throw new Error("Failed to create disbursement log");
+      if (!res.ok) {
+        setFormFeedback(direction, { type: "error", text: await readApiError(res) });
+        return;
+      }
 
       resetDisbursementForm(direction);
       await fetchFinancialData();
     } catch (error) {
       console.error(error);
+      setFormFeedback(direction, { type: "error", text: t("site.request_failed", { defaultValue: "The request failed. Please try again." }) });
     } finally {
       setSubmitting(null);
     }
@@ -442,14 +524,14 @@ export default function FinancialsPage() {
             <Select
               value={disbursementForm.projectId}
               onValueChange={(value) =>
-                updateDisbursementForm(direction, { projectId: value, budgetAllocationId: "none" })
+                updateDisbursementForm(direction, { projectId: value, budgetAllocationId: "none", donorId: "none" })
               }
             >
               <SelectTrigger className="rounded-xl">
                 <SelectValue placeholder={t("site.select_project")} />
               </SelectTrigger>
               <SelectContent>
-                {projects.map((project) => (
+                {manageableProjects.map((project) => (
                   <SelectItem key={project.id} value={project.id}>
                     {project.name}
                   </SelectItem>
@@ -469,7 +551,7 @@ export default function FinancialsPage() {
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="none">{t("site.not_specified")}</SelectItem>
-                {donors.map((donor) => (
+                {donorsForProject(disbursementForm.projectId).map((donor) => (
                   <SelectItem key={donor.id} value={donor.id}>
                     {donor.name}
                   </SelectItem>
@@ -552,6 +634,8 @@ export default function FinancialsPage() {
               className="rounded-xl"
             />
           </div>
+
+          {renderFeedback(direction)}
 
           <div className="md:col-span-2">
             <Button type="submit" disabled={submitting === direction} className="rounded-xl">
@@ -638,6 +722,10 @@ export default function FinancialsPage() {
             <p className="font-serif text-lg text-primary">{formatCurrency(totals.disbursedAmount)}</p>
           </div>
           <div className="px-4 py-2.5 bg-lavender-pale rounded-xl">
+            <span className="text-xs text-muted-foreground">{t("site.received_inward", { defaultValue: "Received (inward)" })}</span>
+            <p className="font-serif text-lg text-lavender">{formatCurrency(totals.receivedAmount ?? 0)}</p>
+          </div>
+          <div className="px-4 py-2.5 bg-lavender-pale rounded-xl">
             <span className="text-xs text-muted-foreground">{t("site.portfolio_progress")}</span>
             <p className="font-serif text-lg text-lavender">
               {totals.physicalPerformance}% <span className="text-xs font-sans text-muted-foreground">{t("site.phys")}</span> / {totals.financialPerformance}% <span className="text-xs font-sans text-muted-foreground">{t("site.fin")}</span>
@@ -670,6 +758,7 @@ export default function FinancialsPage() {
       {/* Disbursement Log Tab */}
       {activeTab === "disbursement-log" && (
         <div className="space-y-6">
+          {canEdit && (
           <div className="bg-card rounded-2xl p-6">
             <div className="mb-6">
               <div>
@@ -683,6 +772,7 @@ export default function FinancialsPage() {
               {disbursementDirections.map(renderDisbursementForm)}
             </div>
           </div>
+          )}
 
           <div className="bg-card rounded-2xl p-6">
             <div className="mb-6 flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
@@ -718,6 +808,7 @@ export default function FinancialsPage() {
       {/* Budget & Expenditure Tab */}
       {activeTab === "budget-control" && (
         <div className="space-y-6">
+          {canEdit && (
           <div className="grid gap-6 lg:grid-cols-2">
             {/* Budget form */}
             <div className="bg-card rounded-2xl p-6">
@@ -728,7 +819,7 @@ export default function FinancialsPage() {
                   <Select value={budgetForm.projectId} onValueChange={(value) => setBudgetForm((prev) => ({ ...prev, projectId: value }))}>
                     <SelectTrigger className="rounded-xl"><SelectValue placeholder={t("site.select_project")} /></SelectTrigger>
                     <SelectContent>
-                      {projects.map((project) => (
+                      {manageableProjects.map((project) => (
                         <SelectItem key={project.id} value={project.id}>{project.name}</SelectItem>
                       ))}
                     </SelectContent>
@@ -764,6 +855,7 @@ export default function FinancialsPage() {
                     className="rounded-xl"
                   />
                 </div>
+                {renderFeedback("budget")}
                 <Button type="submit" disabled={submitting === "budget"} className="rounded-xl">
                   {submitting === "budget" ? t("site.saving") : t("site.save_budget_line")}
                 </Button>
@@ -779,12 +871,12 @@ export default function FinancialsPage() {
                   <Select
                     value={expenditureForm.projectId}
                     onValueChange={(value) =>
-                      setExpenditureForm((prev) => ({ ...prev, projectId: value, budgetAllocationId: "none" }))
+                      setExpenditureForm((prev) => ({ ...prev, projectId: value, budgetAllocationId: "none", donorId: "none" }))
                     }
                   >
                     <SelectTrigger className="rounded-xl"><SelectValue placeholder={t("site.select_project")} /></SelectTrigger>
                     <SelectContent>
-                      {projects.map((project) => (
+                      {manageableProjects.map((project) => (
                         <SelectItem key={project.id} value={project.id}>{project.name}</SelectItem>
                       ))}
                     </SelectContent>
@@ -797,7 +889,7 @@ export default function FinancialsPage() {
                     <SelectTrigger className="rounded-xl"><SelectValue placeholder={t("site.select_donor")} /></SelectTrigger>
                     <SelectContent>
                       <SelectItem value="none">{t("site.not_specified")}</SelectItem>
-                      {donors.map((donor) => (
+                      {donorsForProject(expenditureForm.projectId).map((donor) => (
                         <SelectItem key={donor.id} value={donor.id}>{donor.name}</SelectItem>
                       ))}
                     </SelectContent>
@@ -866,12 +958,14 @@ export default function FinancialsPage() {
                   />
                 </div>
 
+                {renderFeedback("expenditure")}
                 <Button type="submit" disabled={submitting === "expenditure"} className="rounded-xl">
                   {submitting === "expenditure" ? t("site.saving") : t("site.save_expenditure")}
                 </Button>
               </form>
             </div>
           </div>
+          )}
 
           {/* Budget & Expenditure lists */}
           <div className="grid gap-6 lg:grid-cols-2">
@@ -975,7 +1069,7 @@ export default function FinancialsPage() {
                       <div>
                         <div className="flex justify-between text-sm mb-2">
                           <span className="text-muted-foreground">{t("site.physical")}</span>
-                          <span className="font-medium text-foreground">{row.physicalPerformance}% ({row.completedTasks}/{row.totalTasks} tasks)</span>
+                          <span className="font-medium text-foreground">{row.physicalPerformance}% {t("site.avg_task_progress", { defaultValue: "avg. task progress" })} ({row.completedTasks}/{row.totalTasks} {t("site.tasks_completed", { defaultValue: "tasks completed" })})</span>
                         </div>
                         <div className="h-2 rounded-full bg-sage-pale overflow-hidden">
                           <div
@@ -998,9 +1092,10 @@ export default function FinancialsPage() {
                       </div>
                     </div>
 
-                    <div className="mt-4 grid gap-2 text-sm md:grid-cols-3 p-3 bg-muted/30 rounded-xl">
+                    <div className="mt-4 grid gap-2 text-sm md:grid-cols-4 p-3 bg-muted/30 rounded-xl">
                       <p className="text-muted-foreground">{t("site.planned")}: <span className="font-medium text-foreground">{formatCurrency(row.plannedBudget)}</span></p>
                       <p className="text-muted-foreground">{t("site.disbursed_label")}: <span className="font-medium text-foreground">{formatCurrency(row.disbursedAmount)}</span></p>
+                      <p className="text-muted-foreground">{t("site.received_inward", { defaultValue: "Received (inward)" })}: <span className="font-medium text-foreground">{formatCurrency(row.receivedAmount ?? 0)}</span></p>
                       <p className="text-muted-foreground">{t("site.variance_label")}: <span className="font-medium text-foreground">{row.variance > 0 ? `+${row.variance}` : row.variance}%</span></p>
                     </div>
                   </div>

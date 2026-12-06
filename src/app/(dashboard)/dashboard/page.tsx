@@ -59,12 +59,15 @@ export default function DashboardPage() {
         <StatCard
           label={t("site.budget")}
           value={formatCurrency(d.totals?.plannedBudget || 0)}
-          sub={t("site.utilized_amount", { amount: formatCurrency(d.totals?.spentAmount || 0) })}
+          sub={`${t("site.utilized_amount", { amount: formatCurrency(d.totals?.spentAmount || 0) })} · ${t("site.received_inward_amount", {
+            defaultValue: "{{amount}} received (inward)",
+            amount: formatCurrency(d.totals?.receivedAmount || 0),
+          })}`}
           variant="lavender"
         />
         <StatCard
           label={t("site.execution_gap")}
-          value={`${d.performanceGap}%`}
+          value={`${d.performanceGap > 0 ? "+" : ""}${d.performanceGap}%`}
           sub={t("site.between_financial_and_physical_pace")}
           variant="cream"
         />
@@ -217,10 +220,15 @@ export default function DashboardPage() {
                   <div className="flex-1 min-w-0">
                     <p className="text-sm font-medium text-foreground truncate">{r.projectName}</p>
                     <p className="text-xs text-muted-foreground truncate">
-                      {t("site.planned_spent_summary", {
-                        planned: formatCurrency(r.plannedBudget),
-                        spent: formatCurrency(r.spentAmount),
-                      })}
+                      {r.plannedBudget > 0
+                        ? t("site.planned_spent_summary", {
+                            planned: formatCurrency(r.plannedBudget),
+                            spent: formatCurrency(r.spentAmount),
+                          })
+                        : t("site.spent_without_budget", {
+                            defaultValue: "No budget set · {{spent}} spent",
+                            spent: formatCurrency(r.spentAmount),
+                          })}
                     </p>
                   </div>
                 </div>

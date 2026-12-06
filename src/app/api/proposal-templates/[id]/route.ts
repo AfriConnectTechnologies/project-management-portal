@@ -4,6 +4,8 @@ import { eq } from "drizzle-orm";
 import { getSession } from "@/lib/auth";
 import { ensureEditAccess } from "@/lib/rbac";
 import { logAuditEvent } from "@/lib/audit";
+import { isUuid } from "@/lib/validation";
+import { parseTemplateInput } from "../sections";
 
 export async function GET(
   request: NextRequest,
@@ -16,6 +18,9 @@ export async function GET(
     }
 
     const { id } = await params;
+    if (!isUuid(id)) {
+      return NextResponse.json({ error: "Template not found" }, { status: 404 });
+    }
     const template = await db.query.proposalTemplates.findFirst({
       where: eq(proposalTemplates.id, id),
       with: {
@@ -49,7 +54,9 @@ export async function PUT(
     }
 
     const { id } = await params;
-    const body = await request.json();
+    if (!isUuid(id)) {
+      return NextResponse.json({ error: "Template not found" }, { status: 404 });
+    }
     const existingTemplate = await db.query.proposalTemplates.findFirst({
       where: eq(proposalTemplates.id, id),
     });
@@ -57,17 +64,19 @@ export async function PUT(
     if (!existingTemplate) {
       return NextResponse.json({ error: "Template not found" }, { status: 404 });
     }
+    if (session.user.role !== "admin" && existingTemplate.createdBy !== session.userId) {
+      return NextResponse.json({ error: "Only an admin or the template's creator can edit it" }, { status: 403 });
+    }
 
-    const { name, description, category, sections, isActive } = body;
+    const parsed = parseTemplateInput(await request.json().catch(() => null), true);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
 
     const [template] = await db
       .update(proposalTemplates)
       .set({
-        ...(name !== undefined && { name }),
-        ...(description !== undefined && { description }),
-        ...(category !== undefined && { category }),
-        ...(sections !== undefined && { sections }),
-        ...(isActive !== undefined && { isActive }),
+        ...parsed.data,
         updatedAt: new Date(),
       })
       .where(eq(proposalTemplates.id, id))
@@ -102,6 +111,20 @@ export async function DELETE(
     }
 
     const { id } = await params;
+    if (!isUuid(id)) {
+      return NextResponse.json({ error: "Template not found" }, { status: 404 });
+    }
+    const existingTemplate = await db.query.proposalTemplates.findFirst({
+      where: eq(proposalTemplates.id, id),
+      columns: { createdBy: true },
+    });
+    if (!existingTemplate) {
+      return NextResponse.json({ error: "Template not found" }, { status: 404 });
+    }
+    if (session.user.role !== "admin" && existingTemplate.createdBy !== session.userId) {
+      return NextResponse.json({ error: "Only an admin or the template's creator can delete it" }, { status: 403 });
+    }
+
     const [deletedTemplate] = await db
       .delete(proposalTemplates)
       .where(eq(proposalTemplates.id, id))

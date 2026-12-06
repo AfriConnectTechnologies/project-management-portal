@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
-import { donorAccessTokens, donors, emailOutbox } from "@/db/schema";
+import { donorAccessTokens, donors, emailOutbox, projectDonors } from "@/db/schema";
 import { eq, and, desc } from "drizzle-orm";
 import { getSession } from "@/lib/auth";
-import { canAccessDonor, ensureEditAccess } from "@/lib/rbac";
+import { canAccessDonor, canManageDonor, ensureEditAccess } from "@/lib/rbac";
 import { logAuditEvent } from "@/lib/audit";
 import { processPendingEmailOutbox } from "@/lib/email-outbox";
 import { createHash, randomBytes } from "crypto";
@@ -25,7 +25,10 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const body = await request.json();
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
+    }
     const { donorId, expiryDays } = body;
 
     if (!donorId || typeof donorId !== "string" || !UUID_RE.test(donorId)) {
@@ -35,6 +38,13 @@ export async function POST(request: NextRequest) {
     const hasAccess = await canAccessDonor(session.user, donorId);
     if (!hasAccess) {
       return NextResponse.json({ error: "Donor not found" }, { status: 404 });
+    }
+    // The portal shows every project this donor funds, so only someone who manages all of them may share it.
+    if (!(await canManageDonor(session.user, donorId))) {
+      return NextResponse.json(
+        { error: "This donor funds projects you don't manage; ask an administrator to share the portal" },
+        { status: 403 }
+      );
     }
 
     const donor = await db.query.donors.findFirst({
@@ -61,6 +71,13 @@ export async function POST(request: NextRequest) {
     const baseUrl = process.env.NEXT_PUBLIC_APP_URL || new URL(request.url).origin;
     const portalUrl = `${baseUrl}/donor-portal/${rawToken}`;
 
+    // The link is limited to the projects this donor funds today, so linking the donor to
+    // another project later doesn't widen what an already shared link reveals.
+    const fundedProjects = await db.query.projectDonors.findMany({
+      where: eq(projectDonors.donorId, donorId),
+      columns: { projectId: true },
+    });
+
     const accessToken = await db.transaction(async (tx) => {
       const [created] = await tx
         .insert(donorAccessTokens)
@@ -69,6 +86,7 @@ export async function POST(request: NextRequest) {
           tokenHash,
           expiresAt,
           createdBy: session.userId,
+          projectIds: fundedProjects.map((link) => link.projectId),
         })
         .returning();
 
@@ -194,7 +212,7 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json({ error: "Token not found" }, { status: 404 });
     }
 
-    const hasAccess = await canAccessDonor(session.user, existingToken.donorId);
+    const hasAccess = await canManageDonor(session.user, existingToken.donorId);
     if (!hasAccess) {
       return NextResponse.json({ error: "Token not found" }, { status: 404 });
     }

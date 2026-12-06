@@ -4,6 +4,7 @@ import { desc } from "drizzle-orm";
 import { getSession } from "@/lib/auth";
 import { ensureEditAccess } from "@/lib/rbac";
 import { logAuditEvent } from "@/lib/audit";
+import { parseTemplateInput } from "./sections";
 
 export async function GET() {
   try {
@@ -37,21 +38,21 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const body = await request.json();
-    const { name, description, category, sections, isActive } = body;
-
-    if (!name || !Array.isArray(sections) || sections.length === 0) {
-      return NextResponse.json({ error: "Name and at least one section are required" }, { status: 400 });
+    const body = await request.json().catch(() => null);
+    const parsed = parseTemplateInput(body, false);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
     }
+    const input = parsed.data;
 
     const [template] = await db
       .insert(proposalTemplates)
       .values({
-        name,
-        description: description || null,
-        category: category || null,
-        sections,
-        isActive: typeof isActive === "boolean" ? isActive : true,
+        name: input.name!,
+        description: input.description ?? null,
+        category: input.category ?? null,
+        sections: input.sections!,
+        isActive: input.isActive ?? true,
         createdBy: session.userId,
       })
       .returning();

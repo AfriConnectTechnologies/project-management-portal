@@ -34,6 +34,7 @@ type Donor = {
   notes: string | null;
   isActive: boolean;
   createdAt: string;
+  canManage?: boolean;
 };
 
 const donorTypeConfig: Record<string, { bg: string; text: string; label: string }> = {
@@ -64,6 +65,8 @@ export default function DonorsPage() {
   const [filterStatus, setFilterStatus] = useState<string>("all");
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
   const [editingDonor, setEditingDonor] = useState<Donor | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   const [sendingInvites, setSendingInvites] = useState<Set<string>>(new Set());
   const [portalInviteFeedback, setPortalInviteFeedback] = useState<{
     open: boolean;
@@ -142,6 +145,16 @@ export default function DonorsPage() {
       isActive: true,
     });
     setEditingDonor(null);
+    setFormError(null);
+  }
+
+  function showActionError(message: string) {
+    setPortalInviteFeedback({
+      open: true,
+      title: t("site.action_failed", { defaultValue: "Action failed" }),
+      message,
+      variant: "error",
+    });
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -149,36 +162,37 @@ export default function DonorsPage() {
 
     const payload = {
       ...formData,
-      averageGrantSize: formData.averageGrantSize ? parseInt(formData.averageGrantSize) : null,
+      averageGrantSize: formData.averageGrantSize === "" ? null : formData.averageGrantSize,
       isActive: formData.isActive,
     };
 
+    setFormError(null);
+    setSaving(true);
     try {
+      const res = await fetch(editingDonor ? `/api/donors/${editingDonor.id}` : "/api/donors", {
+        method: editingDonor ? "PUT" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.donor) {
+        setFormError(data.error || t("site.failed_to_save_donor", { defaultValue: "Failed to save donor" }));
+        return;
+      }
       if (editingDonor) {
-        const res = await fetch(`/api/donors/${editingDonor.id}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-        const data = await res.json();
-        if (data.donor) {
-          setDonors(donors.map((d) => (d.id === data.donor.id ? data.donor : d)));
-        }
+        setDonors((current) =>
+          current.map((d) => (d.id === data.donor.id ? { ...data.donor, canManage: d.canManage } : d))
+        );
       } else {
-        const res = await fetch("/api/donors", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-        const data = await res.json();
-        if (data.donor) {
-          setDonors([data.donor, ...donors]);
-        }
+        setDonors((current) => [{ ...data.donor, canManage: true }, ...current]);
       }
       resetForm();
       setIsAddDialogOpen(false);
     } catch (error) {
       console.error("Error saving donor:", error);
+      setFormError(t("site.failed_to_save_donor", { defaultValue: "Failed to save donor" }));
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -189,12 +203,17 @@ export default function DonorsPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ isActive: !donor.isActive }),
       });
-      const data = await res.json();
-      if (data.donor) {
-        setDonors(donors.map((d) => (d.id === data.donor.id ? data.donor : d)));
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.donor) {
+        showActionError(data.error || t("site.failed_to_update_donor", { defaultValue: "Failed to update donor" }));
+        return;
       }
+      setDonors((current) =>
+        current.map((d) => (d.id === data.donor.id ? { ...data.donor, canManage: d.canManage } : d))
+      );
     } catch (error) {
       console.error("Error toggling donor status:", error);
+      showActionError(t("site.failed_to_update_donor", { defaultValue: "Failed to update donor" }));
     }
   }
 
@@ -202,15 +221,22 @@ export default function DonorsPage() {
     if (!confirm(t("site.are_you_sure_you_want_to_delete_this_donor"))) return;
 
     try {
-      await fetch(`/api/donors/${id}`, { method: "DELETE" });
-      setDonors(donors.filter((d) => d.id !== id));
+      const res = await fetch(`/api/donors/${id}`, { method: "DELETE" });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        showActionError(data.error || t("site.failed_to_delete_donor", { defaultValue: "Failed to delete donor" }));
+        return;
+      }
+      setDonors((current) => current.filter((d) => d.id !== id));
     } catch (error) {
       console.error("Error deleting donor:", error);
+      showActionError(t("site.failed_to_delete_donor", { defaultValue: "Failed to delete donor" }));
     }
   }
 
   function openEditDialog(donor: Donor) {
     setEditingDonor(donor);
+    setFormError(null);
     setFormData({
       name: donor.name,
       type: donor.type,
@@ -490,11 +516,15 @@ export default function DonorsPage() {
                   />
                 </div>
 
+                {formError && (
+                  <p role="alert" className="text-sm text-destructive">{formError}</p>
+                )}
+
                 <div className="flex gap-2 justify-end">
                   <Button type="button" variant="ghost" onClick={() => { setIsAddDialogOpen(false); resetForm(); }}>
                     {t("site.cancel")}
                   </Button>
-                  <Button type="submit" className="rounded-xl">
+                  <Button type="submit" className="rounded-xl" disabled={saving}>
                     {editingDonor ? t("site.update") : t("site.create")} {t("site.donor")}
                   </Button>
                 </div>
@@ -604,7 +634,7 @@ export default function DonorsPage() {
                       </div>
                     </div>
                   </div>
-                  {canManageDonors && (
+                  {canManageDonors && (donor.canManage || donor.email) && (
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild>
                         <Button variant="ghost" size="icon" className="h-8 w-8 text-muted-foreground shrink-0">
@@ -612,16 +642,20 @@ export default function DonorsPage() {
                         </Button>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end">
-                        <DropdownMenuItem onClick={() => openEditDialog(donor)}>
-                          <Edit className="h-4 w-4 mr-2" /> {t("site.edit")}
-                        </DropdownMenuItem>
-                        <DropdownMenuItem onClick={() => handleToggleActive(donor)}>
-                          {donor.isActive ? (
-                            <><PowerOff className="h-4 w-4 mr-2" /> {t("site.set_non_active")}</>
-                          ) : (
-                            <><Power className="h-4 w-4 mr-2" /> {t("site.set_active")}</>
-                          )}
-                        </DropdownMenuItem>
+                        {donor.canManage && (
+                          <>
+                            <DropdownMenuItem onClick={() => openEditDialog(donor)}>
+                              <Edit className="h-4 w-4 mr-2" /> {t("site.edit")}
+                            </DropdownMenuItem>
+                            <DropdownMenuItem onClick={() => handleToggleActive(donor)}>
+                              {donor.isActive ? (
+                                <><PowerOff className="h-4 w-4 mr-2" /> {t("site.set_non_active")}</>
+                              ) : (
+                                <><Power className="h-4 w-4 mr-2" /> {t("site.set_active")}</>
+                              )}
+                            </DropdownMenuItem>
+                          </>
+                        )}
                         {donor.email && (
                           <DropdownMenuItem
                             onClick={() => handleSendPortalInvite(donor.id)}
@@ -631,9 +665,11 @@ export default function DonorsPage() {
                             {sendingInvites.has(donor.id) ? t("site.sending") : t("site.send_portal_invite")}
                           </DropdownMenuItem>
                         )}
-                        <DropdownMenuItem onClick={() => handleDelete(donor.id)} className="text-destructive">
-                          <Trash2 className="h-4 w-4 mr-2" /> {t("site.delete")}
-                        </DropdownMenuItem>
+                        {donor.canManage && (
+                          <DropdownMenuItem onClick={() => handleDelete(donor.id)} className="text-destructive">
+                            <Trash2 className="h-4 w-4 mr-2" /> {t("site.delete")}
+                          </DropdownMenuItem>
+                        )}
                       </DropdownMenuContent>
                     </DropdownMenu>
                   )}
@@ -677,7 +713,7 @@ export default function DonorsPage() {
                       <span className="font-medium text-foreground">{t("site.focus")}</span> {donor.focusAreas}
                     </p>
                   )}
-                  {donor.averageGrantSize && (
+                  {donor.averageGrantSize != null && (
                     <p className="text-xs text-muted-foreground">
                       <span className="font-medium text-foreground">{t("site.avg_grant")}</span> {formatGrantSize(donor.averageGrantSize)}
                     </p>

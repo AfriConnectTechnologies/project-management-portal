@@ -2,7 +2,9 @@ import { NextRequest, NextResponse } from "next/server";
 import { db, disbursementLogs, type DisbursementDirection } from "@/db";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { getSession } from "@/lib/auth";
-import { canAccessDonor, canAccessProject, ensureEditAccess, getAccessibleProjectIds } from "@/lib/rbac";
+import { canAccessDonor, canAccessProject, ensureEditAccess, ensureProjectManageAccess, getAccessibleProjectIds } from "@/lib/rbac";
+import { isUuid, parseAmount, parseDateInput, parseText } from "@/lib/validation";
+import { resolveProjectRefs } from "../expenditures/project-refs";
 import { logAuditEvent } from "@/lib/audit";
 
 function parseDisbursementDirection(value: unknown): DisbursementDirection | null {
@@ -25,6 +27,10 @@ export async function GET(request: NextRequest) {
 
     if (requestedDirection && !direction) {
       return NextResponse.json({ error: "direction must be either inward or outward" }, { status: 400 });
+    }
+
+    if ((projectId && !isUuid(projectId)) || (donorId && !isUuid(donorId))) {
+      return NextResponse.json({ error: "Invalid id filter" }, { status: 400 });
     }
 
     if (projectId) {
@@ -90,62 +96,73 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const body = await request.json();
-    const {
-      projectId,
-      donorId,
-      budgetAllocationId,
-      expenditureId,
-      direction: rawDirection,
-      activityName,
-      amount,
-      disbursedAt,
-      reference,
-      notes,
-    } = body;
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
+    }
+    const { projectId, direction: rawDirection, amount: rawAmount, disbursedAt: rawDate } = body;
 
     const direction = rawDirection == null ? "outward" : parseDisbursementDirection(rawDirection);
     if (!direction) {
       return NextResponse.json({ error: "direction must be either inward or outward" }, { status: 400 });
     }
 
-    if (!projectId || !activityName || amount === undefined || !disbursedAt) {
+    const activityName = parseText(body.activityName, 255);
+    if (!projectId || !activityName || rawAmount === undefined || !rawDate) {
       return NextResponse.json(
-        { error: "projectId, activityName, amount, and disbursedAt are required" },
+        { error: "projectId, activityName (up to 255 characters), amount, and disbursedAt are required" },
+        { status: 400 }
+      );
+    }
+    if (typeof projectId !== "string" || !isUuid(projectId)) {
+      return NextResponse.json({ error: "Project not found" }, { status: 404 });
+    }
+
+    const amount = parseAmount(rawAmount);
+    if (amount === null) {
+      return NextResponse.json(
+        { error: "amount must be a positive number of at most 2,000,000,000" },
         { status: 400 }
       );
     }
 
-    const numericAmount = Number(amount);
-    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-      return NextResponse.json({ error: "amount must be a positive number" }, { status: 400 });
+    const disbursedAt = parseDateInput(rawDate);
+    if (!disbursedAt) {
+      return NextResponse.json({ error: "disbursedAt is not a valid date" }, { status: 400 });
     }
 
-    const hasProjectAccess = await canAccessProject(session.user, projectId);
-    if (!hasProjectAccess) {
-      return NextResponse.json({ error: "Project not found" }, { status: 404 });
+    const reference = parseText(body.reference, 255);
+    const notes = parseText(body.notes, 10000);
+    if (reference === undefined || notes === undefined) {
+      return NextResponse.json({ error: "reference and notes must be text (reference up to 255 characters)" }, { status: 400 });
     }
 
-    if (typeof donorId === "string" && donorId) {
-      const hasDonorAccess = await canAccessDonor(session.user, donorId);
-      if (!hasDonorAccess) {
-        return NextResponse.json({ error: "Donor not found" }, { status: 404 });
-      }
+    const manageError = await ensureProjectManageAccess(session.user, projectId);
+    if (manageError) return manageError;
+
+    const refsResult = await resolveProjectRefs(projectId, {
+      budgetAllocationId: body.budgetAllocationId,
+      expenditureId: body.expenditureId,
+      donorId: body.donorId,
+    });
+    if (!refsResult.ok) {
+      return NextResponse.json({ error: refsResult.error }, { status: refsResult.status });
     }
+    const { budgetAllocationId, expenditureId, donorId } = refsResult.refs;
 
     const [newDisbursement] = await db
       .insert(disbursementLogs)
       .values({
         projectId,
-        donorId: donorId || null,
-        budgetAllocationId: budgetAllocationId || null,
-        expenditureId: expenditureId || null,
+        donorId,
+        budgetAllocationId,
+        expenditureId,
         direction,
         activityName,
-        amount: Math.round(numericAmount),
-        disbursedAt: new Date(disbursedAt),
-        reference: reference || null,
-        notes: notes || null,
+        amount,
+        disbursedAt,
+        reference,
+        notes,
         createdBy: session.userId,
       })
       .returning();

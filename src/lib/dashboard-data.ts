@@ -29,6 +29,8 @@ export type FinancialRow = {
 export type FinancialTotals = {
   plannedBudget: number;
   spentAmount: number;
+  disbursedAmount?: number;
+  receivedAmount?: number;
   physicalPerformance: number;
   financialPerformance: number;
 };
@@ -78,7 +80,7 @@ export function useDashboardData() {
   }, [projects]);
 
   const overspentProjects = useMemo(
-    () => comparison.filter((r) => r.plannedBudget > 0 && r.spentAmount > r.plannedBudget),
+    () => comparison.filter((r) => r.spentAmount > r.plannedBudget),
     [comparison]
   );
 
@@ -126,10 +128,7 @@ export function useDashboardData() {
     }));
   }, [projects]);
 
-  const performanceGap = Math.max(
-    0,
-    (totals?.financialPerformance || 0) - (totals?.physicalPerformance || 0)
-  );
+  const performanceGap = (totals?.financialPerformance || 0) - (totals?.physicalPerformance || 0);
 
   return {
     projects,

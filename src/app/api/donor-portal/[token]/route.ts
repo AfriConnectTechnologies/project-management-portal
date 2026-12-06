@@ -114,7 +114,12 @@ export async function GET(
       },
     });
 
-    const projectsData = donorProjectLinks.map((link) => ({
+    const allowedProjectIds = accessToken.projectIds ? new Set(accessToken.projectIds) : null;
+    const visibleLinks = allowedProjectIds
+      ? donorProjectLinks.filter((link) => allowedProjectIds.has(link.projectId))
+      : donorProjectLinks;
+
+    const projectsData = visibleLinks.map((link) => ({
       id: link.project.id,
       name: link.project.name,
       description: link.project.description,

@@ -23,6 +23,7 @@ import { Button } from "@/components/ui/button";
 import { TorDocumentEditor } from "@/components/ui/tor-document-editor";
 import { formatCurrency, SUPPORTED_CURRENCIES, type CurrencyCode } from "@/lib/currency";
 import { buildTorDocumentPreviewHtml } from "@/lib/tor-document";
+import { isProposalReadOnly } from "@/app/api/proposals/workflow";
 import {
   buildDocumentLocationMapUrl,
   getDocumentLocationDisplayName,
@@ -39,6 +40,7 @@ type Donor = {
 type Project = {
   id: string;
   name: string;
+  managerId?: string;
 };
 
 type ProposalDocument = {
@@ -192,6 +194,7 @@ export default function ProposalDetailsPage() {
   const [proposal, setProposal] = useState<Proposal | null>(null);
   const [loading, setLoading] = useState(true);
   const [currentUserRole, setCurrentUserRole] = useState<string | null>(null);
+  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
   const [isEditingSections, setIsEditingSections] = useState(false);
   const [isSavingSections, setIsSavingSections] = useState(false);
   const [sectionDrafts, setSectionDrafts] = useState<Record<string, string>>({});
@@ -223,6 +226,7 @@ export default function ProposalDetailsPage() {
       const data = await res.json();
       if (data.user?.role) {
         setCurrentUserRole(data.user.role);
+        setCurrentUserId(data.user.id ?? null);
       }
     } catch (error) {
       console.error("Error fetching current user role:", error);
@@ -302,10 +306,11 @@ export default function ProposalDetailsPage() {
       const data = await res.json();
 
       if (!res.ok || !data.proposal) {
-        throw new Error(data.error || "Unable to update proposal details");
+        setSectionsError(data.error || t("site.could_not_update_proposal_details_please_try_again"));
+        return;
       }
 
-      setProposal(data.proposal);
+      await fetchProposal();
       setIsEditingSections(false);
     } catch (error) {
       console.error(t("site.error_saving_proposal"), error);
@@ -338,7 +343,16 @@ export default function ProposalDetailsPage() {
 
   const status = statusConfig[proposal.status] || statusConfig.draft;
   const type = typeConfig[proposal.proposalType] || typeConfig.grant;
-  const canEditProposal = currentUserRole !== null && PROPOSAL_EDIT_ROLES.has(currentUserRole);
+  const canManageThisProposal =
+    currentUserRole === "admin"
+    || (currentUserRole === "project_manager"
+      && (proposal.creator?.id === currentUserId
+        || (Boolean(proposal.project?.managerId) && proposal.project?.managerId === currentUserId)));
+  const canEditProposal =
+    currentUserRole !== null
+    && PROPOSAL_EDIT_ROLES.has(currentUserRole)
+    && canManageThisProposal
+    && !isProposalReadOnly(proposal.status);
   const documents = proposal.documents ?? [];
   const torDocumentSections = allTemplateSections.map((section) => ({
     key: section.key,

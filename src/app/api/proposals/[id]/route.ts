@@ -4,16 +4,10 @@ import { eq } from "drizzle-orm";
 import { getSession } from "@/lib/auth";
 import { canAccessDonor, canAccessProject, canAccessProposal, ensureEditAccess } from "@/lib/rbac";
 import { logAuditEvent } from "@/lib/audit";
+import { isUuid } from "@/lib/validation";
+import { canManageProposal, checkTorTemplate, datesOutOfOrder, parseProposalFields } from "../proposal-input";
+import { PROPOSAL_TRANSITIONS, isProposalReadOnly, isProposalStatus, proposalTransitionError } from "../workflow";
 import { createNotification, getAdminUserIds } from "@/lib/notifications";
-
-const allowedStatusTransitions: Record<string, string[]> = {
-  draft: ["submitted", "withdrawn"],
-  submitted: ["under_review", "withdrawn"],
-  under_review: ["approved", "rejected", "withdrawn"],
-  approved: [],
-  rejected: [],
-  withdrawn: [],
-};
 
 function buildLookupText(payload: {
   title?: string | null;
@@ -39,8 +33,7 @@ export async function GET(
     }
 
     const { id } = await params;
-    const hasAccess = await canAccessProposal(session.user, id);
-    if (!hasAccess) {
+    if (!isUuid(id) || !(await canAccessProposal(session.user, id))) {
       return NextResponse.json({ error: "Proposal not found" }, { status: 404 });
     }
 
@@ -88,18 +81,15 @@ export async function PUT(
     }
 
     const { id } = await params;
-    const hasAccess = await canAccessProposal(session.user, id);
-    if (!hasAccess) {
+    if (!isUuid(id) || !(await canAccessProposal(session.user, id))) {
       return NextResponse.json({ error: "Proposal not found" }, { status: 404 });
     }
 
-    const body = await request.json();
-    if (body.projectId === "") {
-      body.projectId = null;
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
     }
-    if (body.donorId === "") {
-      body.donorId = null;
-    }
+
     const existingProposal = await db.query.proposals.findFirst({
       where: eq(proposals.id, id),
     });
@@ -108,53 +98,106 @@ export async function PUT(
       return NextResponse.json({ error: "Proposal not found" }, { status: 404 });
     }
 
-    if (typeof body.projectId === "string" && body.projectId !== null) {
-      const canUseProject = await canAccessProject(session.user, body.projectId);
+    if (!(await canManageProposal(session.user, existingProposal))) {
+      return NextResponse.json(
+        { error: "Only an admin, the proposal's author or the project's manager can change it" },
+        { status: 403 }
+      );
+    }
+
+    if (isProposalReadOnly(existingProposal.status)) {
+      return NextResponse.json(
+        { error: `This proposal is ${existingProposal.status} and can no longer be changed` },
+        { status: 409 }
+      );
+    }
+
+    const parsed = parseProposalFields(body, true);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const input = parsed.data;
+
+    let nextStatus = existingProposal.status;
+    if (body.status !== undefined && body.status !== existingProposal.status) {
+      if (!isProposalStatus(body.status)) {
+        return NextResponse.json({ error: "Invalid status" }, { status: 400 });
+      }
+      const transitionError = proposalTransitionError(session.user, existingProposal, body.status);
+      if (transitionError) {
+        const isValidMove = PROPOSAL_TRANSITIONS[existingProposal.status].includes(body.status);
+        return NextResponse.json({ error: transitionError }, { status: isValidMove ? 403 : 400 });
+      }
+      nextStatus = body.status;
+    }
+
+    if (
+      input.amountApproved !== undefined
+      && input.amountApproved !== existingProposal.amountApproved
+      && !(nextStatus === "approved" && nextStatus !== existingProposal.status)
+    ) {
+      return NextResponse.json(
+        { error: "The approved amount can only be set by an admin when approving the proposal" },
+        { status: 400 }
+      );
+    }
+
+    const merged = {
+      startDate: input.startDate !== undefined ? input.startDate : existingProposal.startDate,
+      endDate: input.endDate !== undefined ? input.endDate : existingProposal.endDate,
+      proposalType: input.proposalType ?? existingProposal.proposalType,
+      templateId: input.templateId !== undefined ? input.templateId : existingProposal.templateId,
+      templateData: input.templateData !== undefined ? input.templateData : existingProposal.templateData,
+    };
+
+    if (datesOutOfOrder(merged.startDate, merged.endDate)) {
+      return NextResponse.json({ error: "End date can't be before the start date" }, { status: 400 });
+    }
+
+    if (
+      merged.proposalType === "tor"
+      && (input.templateId !== undefined || input.templateData !== undefined || input.proposalType !== undefined)
+    ) {
+      const templateError = await checkTorTemplate(merged.templateId, merged.templateData, {
+        requireActive: merged.templateId !== existingProposal.templateId,
+      });
+      if (templateError) {
+        return NextResponse.json({ error: templateError.error }, { status: templateError.status });
+      }
+    }
+
+    if (input.projectId) {
+      const canUseProject = await canAccessProject(session.user, input.projectId);
       if (!canUseProject) {
         return NextResponse.json({ error: "Project not found" }, { status: 404 });
       }
     }
 
-    if (typeof body.donorId === "string" && body.donorId !== null) {
-      const canUseDonor = await canAccessDonor(session.user, body.donorId);
+    if (input.donorId) {
+      const canUseDonor = await canAccessDonor(session.user, input.donorId);
       if (!canUseDonor) {
         return NextResponse.json({ error: "Donor not found" }, { status: 404 });
       }
     }
 
-    if (body.status && body.status !== existingProposal.status) {
-      const nextStates = allowedStatusTransitions[existingProposal.status] || [];
-      if (!nextStates.includes(body.status)) {
-        return NextResponse.json(
-          { error: `Invalid status transition from ${existingProposal.status} to ${body.status}` },
-          { status: 400 }
-        );
-      }
-    }
-
-    const nextTitle = typeof body.title === "string" ? body.title : existingProposal.title;
-    const nextDescription = typeof body.description === "string" ? body.description : existingProposal.description;
-    const nextNotes = typeof body.notes === "string" ? body.notes : existingProposal.notes;
-    const nextTorCode = typeof body.torCode === "string" ? body.torCode : existingProposal.torCode;
-    const nextTorSubmissionRef =
-      typeof body.torSubmissionRef === "string" ? body.torSubmissionRef : existingProposal.torSubmissionRef;
-
+    const statusChanged = nextStatus !== existingProposal.status;
+    const now = new Date();
     const [updatedProposal] = await db
       .update(proposals)
       .set({
-        ...body,
-        submissionDate: body.submissionDate ? new Date(body.submissionDate) : undefined,
-        decisionDate: body.decisionDate ? new Date(body.decisionDate) : undefined,
-        startDate: body.startDate ? new Date(body.startDate) : undefined,
-        endDate: body.endDate ? new Date(body.endDate) : undefined,
+        ...input,
+        status: nextStatus,
+        ...(statusChanged && nextStatus === "submitted" && !existingProposal.submissionDate && { submissionDate: now }),
+        ...(statusChanged && (nextStatus === "approved" || nextStatus === "rejected") && { decisionDate: now }),
         lookupText: buildLookupText({
-          title: nextTitle,
-          description: nextDescription,
-          notes: nextNotes,
-          torCode: nextTorCode,
-          torSubmissionRef: nextTorSubmissionRef,
+          title: input.title ?? existingProposal.title,
+          description: input.description !== undefined ? input.description : existingProposal.description,
+          notes: input.notes !== undefined ? input.notes : existingProposal.notes,
+          torCode: input.torCode !== undefined ? input.torCode : existingProposal.torCode,
+          torSubmissionRef:
+            input.torSubmissionRef !== undefined ? input.torSubmissionRef : existingProposal.torSubmissionRef,
         }),
-        updatedAt: new Date(),
+        updatedAt: now,
       })
       .where(eq(proposals.id, id))
       .returning();
@@ -173,8 +216,8 @@ export async function PUT(
     });
 
     // Notify on status changes
-    if (body.status && body.status !== existingProposal.status) {
-      const newStatus = body.status as string;
+    if (statusChanged) {
+      const newStatus = nextStatus;
 
       // Notify creator on approval/rejection
       if (newStatus === "approved" || newStatus === "rejected") {
@@ -226,9 +269,28 @@ export async function DELETE(
     }
 
     const { id } = await params;
-    const hasAccess = await canAccessProposal(session.user, id);
-    if (!hasAccess) {
+    if (!isUuid(id) || !(await canAccessProposal(session.user, id))) {
       return NextResponse.json({ error: "Proposal not found" }, { status: 404 });
+    }
+
+    const existingProposal = await db.query.proposals.findFirst({
+      where: eq(proposals.id, id),
+      columns: { status: true, createdBy: true, projectId: true },
+    });
+    if (!existingProposal) {
+      return NextResponse.json({ error: "Proposal not found" }, { status: 404 });
+    }
+    if (!(await canManageProposal(session.user, existingProposal))) {
+      return NextResponse.json(
+        { error: "Only an admin, the proposal's author or the project's manager can delete it" },
+        { status: 403 }
+      );
+    }
+    if (isProposalReadOnly(existingProposal.status) && session.user.role !== "admin") {
+      return NextResponse.json(
+        { error: `This proposal is ${existingProposal.status}; only an admin can delete it` },
+        { status: 409 }
+      );
     }
 
     const [deletedProposal] = await db.delete(proposals).where(eq(proposals.id, id)).returning();

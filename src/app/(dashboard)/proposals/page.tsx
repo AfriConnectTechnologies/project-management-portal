@@ -39,6 +39,7 @@ import { CurrencyInput } from "@/components/currency-input";
 import { formatCurrency as formatCurrencyUtil } from "@/lib/currency";
 import { SUPPORTED_CURRENCIES, type CurrencyCode } from "@/lib/currency";
 import { isRichTextEmpty } from "@/lib/rich-text";
+import { allowedNextStatuses, isProposalReadOnly } from "@/app/api/proposals/workflow";
 import {
   buildDocumentLocationMapUrl,
   DOCUMENT_LOCATION_TIMEOUT_MS,
@@ -58,6 +59,7 @@ type Donor = {
 type Project = {
   id: string;
   name: string;
+  managerId?: string;
 };
 
 type TemplateSection = {
@@ -84,6 +86,7 @@ type ProposalTemplate = {
   category: string | null;
   sections: TemplateSection[];
   isActive: boolean;
+  createdBy?: string;
 };
 
 type ProposalDocument = {
@@ -158,6 +161,7 @@ type Proposal = {
   description: string | null;
   notes: string | null;
   createdAt: string;
+  createdBy: string;
   donor: Donor | null;
   project: Project | null;
   template: { id: string; name: string; category: string | null } | null;
@@ -321,6 +325,9 @@ export default function ProposalsPage() {
   const [editingTemplate, setEditingTemplate] = useState<ProposalTemplate | null>(null);
   const [templateSearch, setTemplateSearch] = useState("");
   const [proposalFormError, setProposalFormError] = useState("");
+  const [actionError, setActionError] = useState("");
+  const [documentError, setDocumentError] = useState("");
+  const [currentUser, setCurrentUser] = useState<{ id: string; role: string } | null>(null);
   const [templateFormError, setTemplateFormError] = useState("");
   const [isTemplateSaving, setIsTemplateSaving] = useState(false);
   const [deletingTemplateId, setDeletingTemplateId] = useState<string | null>(null);
@@ -488,6 +495,18 @@ export default function ProposalsPage() {
     fetchTemplates();
   }, [fetchDonors, fetchProjects, fetchTemplates]);
 
+  useEffect(() => {
+    fetch("/api/auth/me", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => setCurrentUser(data?.user ? { id: data.user.id, role: data.user.role } : null))
+      .catch(() => setCurrentUser(null));
+  }, []);
+
+  async function readApiError(res: Response, fallback: string) {
+    const data = await res.json().catch(() => ({}));
+    return typeof data.error === "string" && data.error ? data.error : fallback;
+  }
+
   function resetTemplateForm() {
     setTemplateFormError("");
     setTemplateForm({
@@ -589,18 +608,17 @@ export default function ProposalsPage() {
 
     try {
       setIsTemplateSaving(true);
-      if (editingTemplate) {
-        await fetch(`/api/proposal-templates/${editingTemplate.id}`, {
-          method: "PUT",
+      const res = await fetch(
+        editingTemplate ? `/api/proposal-templates/${editingTemplate.id}` : "/api/proposal-templates",
+        {
+          method: editingTemplate ? "PUT" : "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
-        });
-      } else {
-        await fetch("/api/proposal-templates", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
+        }
+      );
+      if (!res.ok) {
+        setTemplateFormError(await readApiError(res, t("site.could_not_save_template_please_try_again")));
+        return;
       }
       await fetchTemplates();
       resetTemplateForm();
@@ -616,7 +634,12 @@ export default function ProposalsPage() {
     if (!confirm(t("site.delete_this_template"))) return;
     try {
       setDeletingTemplateId(templateId);
-      await fetch(`/api/proposal-templates/${templateId}`, { method: "DELETE" });
+      setTemplateFormError("");
+      const res = await fetch(`/api/proposal-templates/${templateId}`, { method: "DELETE" });
+      if (!res.ok) {
+        setTemplateFormError(await readApiError(res, t("site.error_deleting_template")));
+        return;
+      }
       await fetchTemplates();
       if (editingTemplate?.id === templateId) {
         resetTemplateForm();
@@ -673,18 +696,29 @@ export default function ProposalsPage() {
       }
     }
 
+    if (formData.startDate && formData.endDate && formData.endDate < formData.startDate) {
+      setProposalFormError(t("site.end_date_before_start", { defaultValue: "End date can't be before the start date." }));
+      return;
+    }
+
+    const statusChanged = Boolean(editingProposal && formData.status !== editingProposal.status);
     const payload = {
-      ...formData,
+      title: formData.title,
+      proposalType: formData.proposalType,
       donorId: formData.donorId || null,
       projectId: formData.projectId || null,
       templateId: formData.templateId || null,
-      amountRequested: parseInt(formData.amountRequested),
-      amountApproved: formData.amountApproved ? parseInt(formData.amountApproved) : null,
-      submissionDate: formData.submissionDate || null,
-      decisionDate: formData.decisionDate || null,
+      torCode: formData.torCode,
+      torSubmissionRef: formData.torSubmissionRef,
+      amountRequested: formData.amountRequested,
+      currency: formData.currency,
       startDate: formData.startDate || null,
       endDate: formData.endDate || null,
+      description: formData.description,
+      notes: formData.notes,
       templateData: formData.proposalType === "tor" ? formData.templateData : null,
+      ...(statusChanged ? { status: formData.status } : {}),
+      ...(statusChanged && formData.status === "approved" ? { amountApproved: formData.amountApproved || null } : {}),
     };
 
     try {
@@ -722,28 +756,65 @@ export default function ProposalsPage() {
   async function handleDelete(id: string) {
     if (!confirm(t("site.are_you_sure_you_want_to_delete_this_proposal"))) return;
 
+    setActionError("");
     try {
-      await fetch(`/api/proposals/${id}`, { method: "DELETE" });
+      const res = await fetch(`/api/proposals/${id}`, { method: "DELETE" });
+      if (!res.ok) {
+        setActionError(await readApiError(res, t("site.error_deleting_proposal")));
+        return;
+      }
       await refreshProposalData();
     } catch (error) {
       console.error(t("site.error_deleting_proposal"), error);
+      setActionError(t("site.error_deleting_proposal"));
     }
   }
 
   async function handleStatusChange(id: string, newStatus: string) {
+    setActionError("");
     try {
       const res = await fetch(`/api/proposals/${id}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status: newStatus }),
       });
-      const data = await res.json();
-      if (data.proposal) {
-        await refreshProposalData();
+      if (!res.ok) {
+        setActionError(await readApiError(res, t("site.error_updating_proposal_status")));
+        return;
       }
+      await refreshProposalData();
     } catch (error) {
       console.error(t("site.error_updating_proposal_status"), error);
+      setActionError(t("site.error_updating_proposal_status"));
     }
+  }
+
+  function canManageProposalEntry(proposal: Proposal) {
+    if (!currentUser) return false;
+    if (currentUser.role === "admin") return true;
+    if (currentUser.role !== "project_manager") return false;
+    if (proposal.createdBy === currentUser.id) return true;
+    const project = proposal.project ? projects.find((entry) => entry.id === proposal.project?.id) : null;
+    return Boolean(project?.managerId && project.managerId === currentUser.id);
+  }
+
+  function statusMenuLabel(nextStatus: string) {
+    switch (nextStatus) {
+      case "submitted":
+        return t("site.mark_as_submitted");
+      case "under_review":
+        return t("site.mark_as_under_review");
+      case "approved":
+        return t("site.mark_as_approved");
+      case "rejected":
+        return t("site.mark_as_rejected");
+      default:
+        return t("site.mark_as_withdrawn", { defaultValue: "Withdraw" });
+    }
+  }
+
+  function canManageTemplate(template: ProposalTemplate) {
+    return currentUser?.role === "admin" || (Boolean(template.createdBy) && template.createdBy === currentUser?.id);
   }
 
   function openEditDialog(proposal: Proposal) {
@@ -774,6 +845,7 @@ export default function ProposalsPage() {
 
   async function openDocumentsDialog(proposal: Proposal) {
     setDocumentsDialogProposal(proposal);
+    setDocumentError("");
     setUploadLocation(createEmptyUploadLocation());
     setUploadLocationError("");
     setCapturingUploadLocation(false);
@@ -796,17 +868,21 @@ export default function ProposalsPage() {
     if (locationPayload) {
       formDataPayload.append("locationMetadata", locationPayload);
     }
+    setDocumentError("");
     try {
       const res = await fetch(`/api/proposals/${documentsDialogProposal.id}/documents`, {
         method: "POST",
         body: formDataPayload,
       });
-      const data = await res.json();
-      if (data.document) {
-        setDocuments((prev) => [data.document, ...prev]);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.document) {
+        setDocumentError(data.error || t("site.error_uploading_proposal_document"));
+        return;
       }
+      setDocuments((prev) => [data.document, ...prev]);
     } catch (error) {
       console.error(t("site.error_uploading_proposal_document"), error);
+      setDocumentError(t("site.error_uploading_proposal_document"));
     } finally {
       e.target.value = "";
     }
@@ -854,11 +930,17 @@ export default function ProposalsPage() {
   }
 
   async function handleDeleteDocument(documentId: string) {
+    setDocumentError("");
     try {
-      await fetch(`/api/proposal-documents/${documentId}`, { method: "DELETE" });
+      const res = await fetch(`/api/proposal-documents/${documentId}`, { method: "DELETE" });
+      if (!res.ok) {
+        setDocumentError(await readApiError(res, t("site.error_deleting_proposal_document")));
+        return;
+      }
       setDocuments((prev) => prev.filter((doc) => doc.id !== documentId));
     } catch (error) {
       console.error(t("site.error_deleting_proposal_document"), error);
+      setDocumentError(t("site.error_deleting_proposal_document"));
     }
   }
 
@@ -877,6 +959,18 @@ export default function ProposalsPage() {
     return (bytes / (1024 * 1024)).toFixed(1) + " MB";
   }
 
+  const canEditProposals = currentUser?.role === "admin" || currentUser?.role === "project_manager";
+  const statusOptions = editingProposal
+    ? [editingProposal.status, ...allowedNextStatuses(currentUser ?? { id: "", role: "" }, editingProposal)]
+    : ["draft"];
+  const approvingInForm = Boolean(
+    editingProposal && formData.status === "approved" && editingProposal.status !== "approved"
+  );
+  const canChangeDocuments = Boolean(
+    documentsDialogProposal
+      && canManageProposalEntry(documentsDialogProposal)
+      && (!isProposalReadOnly(documentsDialogProposal.status) || currentUser?.role === "admin")
+  );
   const activeTemplates = templates.filter((template) => template.isActive);
   const filteredTemplates = templates.filter((template) => {
     const q = templateSearch.trim().toLowerCase();
@@ -943,9 +1037,11 @@ export default function ProposalsPage() {
           </div>
           <div className="flex items-center gap-3 shrink-0">
             <Dialog open={isTemplateDialogOpen} onOpenChange={(open) => { setIsTemplateDialogOpen(open); if (!open) resetTemplateForm(); }}>
-              <DialogTrigger asChild>
-                <Button variant="outline" className="rounded-xl">{t("site.manage_templates")}</Button>
-              </DialogTrigger>
+              {canEditProposals && (
+                <DialogTrigger asChild>
+                  <Button variant="outline" className="rounded-xl">{t("site.manage_templates")}</Button>
+                </DialogTrigger>
+              )}
               <DialogContent className="w-[96vw] sm:max-w-[1200px] max-h-[88vh] overflow-hidden p-0 gap-0">
                 <DialogHeader className="px-6 py-4 border-b border-border">
                   <DialogTitle className="font-serif text-xl">{t("site.template_manager")}</DialogTitle>
@@ -1019,17 +1115,19 @@ export default function ProposalsPage() {
                                 }`}>
                                   {template.isActive ? t("site.active") : t("site.inactive")}
                                 </span>
-                                <Button
-                                  type="button"
-                                  size="icon"
-                                  variant="ghost"
-                                  className="h-7 w-7 text-destructive"
-                                  aria-label={t("site.delete_template")}
-                                  disabled={deletingTemplateId === template.id}
-                                  onClick={() => handleDeleteTemplate(template.id)}
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </Button>
+                                {canManageTemplate(template) && (
+                                  <Button
+                                    type="button"
+                                    size="icon"
+                                    variant="ghost"
+                                    className="h-7 w-7 text-destructive"
+                                    aria-label={t("site.delete_template")}
+                                    disabled={deletingTemplateId === template.id}
+                                    onClick={() => handleDeleteTemplate(template.id)}
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </Button>
+                                )}
                               </div>
                             </div>
                           </div>
@@ -1216,7 +1314,7 @@ export default function ProposalsPage() {
 
                       <div className="flex items-center justify-between">
                         <div className="flex gap-2">
-                          {editingTemplate ? (
+                          {editingTemplate && canManageTemplate(editingTemplate) ? (
                             <Button
                               type="button"
                               variant="ghost"
@@ -1231,7 +1329,14 @@ export default function ProposalsPage() {
                           <Button type="button" variant="ghost" onClick={resetTemplateForm}>
                             {t("site.clear")}
                           </Button>
-                          <Button type="submit" disabled={isTemplateSaving} className="rounded-xl">
+                          <Button
+                            type="submit"
+                            disabled={isTemplateSaving || Boolean(editingTemplate && !canManageTemplate(editingTemplate))}
+                            title={editingTemplate && !canManageTemplate(editingTemplate)
+                              ? t("site.only_admin_or_creator_can_edit_template", { defaultValue: "Only an admin or the template's creator can edit it" })
+                              : undefined}
+                            className="rounded-xl"
+                          >
                             {isTemplateSaving
                               ? (editingTemplate ? t("site.updating") : t("site.creating"))
                               : (editingTemplate ? t("site.update_template") : t("site.create_template"))}
@@ -1244,11 +1349,13 @@ export default function ProposalsPage() {
               </DialogContent>
             </Dialog>
             <Dialog open={isAddDialogOpen} onOpenChange={(open) => { setIsAddDialogOpen(open); if (!open) resetForm(); }}>
-              <DialogTrigger asChild>
-                <Button className="rounded-xl">
-                  <Plus className="h-4 w-4 mr-2" /> {t("site.new_entry")}
-                </Button>
-              </DialogTrigger>
+              {canEditProposals && (
+                <DialogTrigger asChild>
+                  <Button className="rounded-xl">
+                    <Plus className="h-4 w-4 mr-2" /> {t("site.new_entry")}
+                  </Button>
+                </DialogTrigger>
+              )}
               <DialogContent className="w-[96vw] sm:max-w-5xl max-h-[92vh] overflow-y-auto p-0 gap-0">
                 <DialogHeader>
                   <DialogTitle className="border-b border-border/70 px-6 py-4 font-serif text-xl">
@@ -1411,20 +1518,37 @@ export default function ProposalsPage() {
                       <Select
                         value={formData.status}
                         onValueChange={(value) => setFormData({ ...formData, status: value })}
+                        disabled={statusOptions.length <= 1}
                       >
                         <SelectTrigger className="rounded-xl">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="draft">{t("site.draft")}</SelectItem>
-                          <SelectItem value="submitted">{t("site.submitted")}</SelectItem>
-                          <SelectItem value="under_review">{t("site.under_review")}</SelectItem>
-                          <SelectItem value="approved">{t("site.approved")}</SelectItem>
-                          <SelectItem value="rejected">{t("site.rejected")}</SelectItem>
-                          <SelectItem value="withdrawn">{t("site.withdrawn")}</SelectItem>
+                          {statusOptions.map((option) => (
+                            <SelectItem key={option} value={option}>{t(`site.${option}`)}</SelectItem>
+                          ))}
                         </SelectContent>
                       </Select>
                     </div>
+                    <div className="space-y-2">
+                      <Label htmlFor="proposalCurrency">{t("site.currency", { defaultValue: "Currency" })}</Label>
+                      <Select
+                        value={normalizeCurrency(formData.currency)}
+                        onValueChange={(value) => setFormData((prev) => ({ ...prev, currency: value }))}
+                      >
+                        <SelectTrigger id="proposalCurrency" className="rounded-xl">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {SUPPORTED_CURRENCIES.map((code) => (
+                            <SelectItem key={code} value={code}>{code}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </div>
+
+                  <div className="grid gap-4 md:grid-cols-2">
                     <div className="space-y-2">
                       <Label htmlFor="amountRequested">{t("site.amount_requested")}</Label>
                       <CurrencyInput
@@ -1432,24 +1556,24 @@ export default function ProposalsPage() {
                         value={formData.amountRequested}
                         onChange={(val) => setFormData(prev => ({ ...prev, amountRequested: val }))}
                         currency={normalizeCurrency(formData.currency)}
-                        onCurrencyChange={(c) => setFormData(prev => ({ ...prev, currency: c }))}
+                        min={0}
                         required
                       />
                     </div>
+                    {(approvingInForm || (editingProposal && formData.amountApproved)) && (
+                      <div className="space-y-2">
+                        <Label htmlFor="amountApproved">{t("site.amount_approved")}</Label>
+                        <CurrencyInput
+                          id="amountApproved"
+                          value={formData.amountApproved}
+                          onChange={(val) => setFormData(prev => ({ ...prev, amountApproved: val }))}
+                          currency={normalizeCurrency(formData.currency)}
+                          min={0}
+                          disabled={!approvingInForm}
+                        />
+                      </div>
+                    )}
                   </div>
-
-                  {formData.status === "approved" && (
-                    <div className="space-y-2">
-                      <Label htmlFor="amountApproved">{t("site.amount_approved")}</Label>
-                      <CurrencyInput
-                        id="amountApproved"
-                        value={formData.amountApproved}
-                        onChange={(val) => setFormData(prev => ({ ...prev, amountApproved: val }))}
-                        currency={normalizeCurrency(formData.currency)}
-                        onCurrencyChange={(c) => setFormData(prev => ({ ...prev, currency: c }))}
-                      />
-                    </div>
-                  )}
 
                   <div className="grid gap-4 md:grid-cols-2">
                     <div className="space-y-2">
@@ -1458,7 +1582,7 @@ export default function ProposalsPage() {
                         id="submissionDate"
                         type="date"
                         value={formData.submissionDate}
-                        onChange={(e) => setFormData({ ...formData, submissionDate: e.target.value })}
+                        disabled
                         className="rounded-xl"
                       />
                     </div>
@@ -1468,7 +1592,7 @@ export default function ProposalsPage() {
                         id="decisionDate"
                         type="date"
                         value={formData.decisionDate}
-                        onChange={(e) => setFormData({ ...formData, decisionDate: e.target.value })}
+                        disabled
                         className="rounded-xl"
                       />
                     </div>
@@ -1491,6 +1615,7 @@ export default function ProposalsPage() {
                         id="endDate"
                         type="date"
                         value={formData.endDate}
+                        min={formData.startDate || undefined}
                         onChange={(e) => setFormData({ ...formData, endDate: e.target.value })}
                         className="rounded-xl"
                       />
@@ -1537,6 +1662,15 @@ export default function ProposalsPage() {
           </div>
         </div>
       </header>
+
+      {actionError && (
+        <div role="alert" className="mb-6 flex items-start justify-between gap-3 rounded-xl bg-rose-pale px-4 py-3 text-sm text-rose-muted">
+          <p>{actionError}</p>
+          <button type="button" onClick={() => setActionError("")} aria-label={t("site.close", { defaultValue: "Close" })}>
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
 
       {/* Summary strip */}
       <div className="flex gap-3 mb-8 flex-wrap">
@@ -1653,7 +1787,7 @@ export default function ProposalsPage() {
                   ? t("site.no_entries_match_your_filters")
                   : t("site.no_proposals_yet_create_your_first_entry")}
               </p>
-              {!searchQuery && filterStatus === "all" && filterType === "all" && (
+              {canEditProposals && !searchQuery && filterStatus === "all" && filterType === "all" && (
                 <Button onClick={() => setIsAddDialogOpen(true)} className="rounded-xl">
                   <Plus className="h-4 w-4 mr-2" /> {t("site.create_your_first_entry")}
                 </Button>
@@ -1728,27 +1862,26 @@ export default function ProposalsPage() {
                               <FileText className="h-4 w-4 mr-2" /> {t("site.view_details")}
                             </Link>
                           </DropdownMenuItem>
-                          <DropdownMenuItem onClick={() => openEditDialog(proposal)}>
-                            <Edit className="h-4 w-4 mr-2" /> {t("site.edit")}
-                          </DropdownMenuItem>
+                          {canManageProposalEntry(proposal) && !isProposalReadOnly(proposal.status) && (
+                            <DropdownMenuItem onClick={() => openEditDialog(proposal)}>
+                              <Edit className="h-4 w-4 mr-2" /> {t("site.edit")}
+                            </DropdownMenuItem>
+                          )}
                           <DropdownMenuItem onClick={() => openDocumentsDialog(proposal)}>
                             <FileText className="h-4 w-4 mr-2" /> {t("site.documents")}
                           </DropdownMenuItem>
-                          <DropdownMenuItem onClick={() => handleStatusChange(proposal.id, "submitted")}>
-                            {t("site.mark_as_submitted")}
-                          </DropdownMenuItem>
-                          <DropdownMenuItem onClick={() => handleStatusChange(proposal.id, "under_review")}>
-                            {t("site.mark_as_under_review")}
-                          </DropdownMenuItem>
-                          <DropdownMenuItem onClick={() => handleStatusChange(proposal.id, "approved")}>
-                            {t("site.mark_as_approved")}
-                          </DropdownMenuItem>
-                          <DropdownMenuItem onClick={() => handleStatusChange(proposal.id, "rejected")}>
-                            {t("site.mark_as_rejected")}
-                          </DropdownMenuItem>
-                          <DropdownMenuItem onClick={() => handleDelete(proposal.id)} className="text-destructive">
-                            <Trash2 className="h-4 w-4 mr-2" /> {t("site.delete")}
-                          </DropdownMenuItem>
+                          {canManageProposalEntry(proposal) && currentUser &&
+                            allowedNextStatuses(currentUser, proposal).map((nextStatus) => (
+                              <DropdownMenuItem key={nextStatus} onClick={() => handleStatusChange(proposal.id, nextStatus)}>
+                                {statusMenuLabel(nextStatus)}
+                              </DropdownMenuItem>
+                            ))}
+                          {canManageProposalEntry(proposal) &&
+                            (!isProposalReadOnly(proposal.status) || currentUser?.role === "admin") && (
+                            <DropdownMenuItem onClick={() => handleDelete(proposal.id)} className="text-destructive">
+                              <Trash2 className="h-4 w-4 mr-2" /> {t("site.delete")}
+                            </DropdownMenuItem>
+                          )}
                         </DropdownMenuContent>
                       </DropdownMenu>
                     </div>
@@ -1872,15 +2005,26 @@ export default function ProposalsPage() {
           <div className="space-y-4 mt-4">
             <div className="flex items-center justify-between">
               <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{t("site.attachments")}</p>
-              <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                <Button size="sm" variant="outline" className="rounded-xl h-7 text-xs" asChild>
-                  <span>
-                    <Upload className="h-3 w-3 mr-1.5" /> {t("site.upload")}
-                  </span>
-                </Button>
-                <input type="file" className="hidden" onChange={handleDocumentUpload} />
-              </label>
+              {canChangeDocuments && (
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <Button size="sm" variant="outline" className="rounded-xl h-7 text-xs" asChild>
+                    <span>
+                      <Upload className="h-3 w-3 mr-1.5" /> {t("site.upload")}
+                    </span>
+                  </Button>
+                  <input
+                    type="file"
+                    className="hidden"
+                    accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.csv,.txt,.png,.jpg,.jpeg,.gif,.webp,.zip"
+                    onChange={handleDocumentUpload}
+                  />
+                </label>
+              )}
             </div>
+
+            {documentError && (
+              <p role="alert" className="text-sm text-destructive">{documentError}</p>
+            )}
 
             <div className="rounded-xl border border-border/70 bg-muted/20 p-4">
               <div className="space-y-3">
@@ -1967,14 +2111,16 @@ export default function ProposalsPage() {
                         </div>
                       )}
                     </div>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="opacity-0 group-hover:opacity-100 h-6 w-6 text-destructive transition-opacity"
-                      onClick={() => handleDeleteDocument(doc.id)}
-                    >
-                      <X className="h-3 w-3" />
-                    </Button>
+                    {canChangeDocuments && (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="opacity-0 group-hover:opacity-100 h-6 w-6 text-destructive transition-opacity"
+                        onClick={() => handleDeleteDocument(doc.id)}
+                      >
+                        <X className="h-3 w-3" />
+                      </Button>
+                    )}
                   </div>
                 );})}
               </div>

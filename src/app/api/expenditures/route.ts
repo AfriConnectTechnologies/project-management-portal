@@ -2,7 +2,9 @@ import { NextRequest, NextResponse } from "next/server";
 import { db, expenditures, projects } from "@/db";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { getSession } from "@/lib/auth";
-import { canAccessDonor, canAccessProject, ensureEditAccess, getAccessibleProjectIds } from "@/lib/rbac";
+import { canAccessProject, ensureEditAccess, ensureProjectManageAccess, getAccessibleProjectIds } from "@/lib/rbac";
+import { isUuid, parseAmount, parseDateInput, parseText, pgErrorCode, PG_NUMERIC_OUT_OF_RANGE } from "@/lib/validation";
+import { getOverBudgetWarning, resolveProjectRefs } from "./project-refs";
 import { logAuditEvent } from "@/lib/audit";
 
 export async function GET(request: NextRequest) {
@@ -15,6 +17,10 @@ export async function GET(request: NextRequest) {
     const { searchParams } = new URL(request.url);
     const projectId = searchParams.get("projectId");
     const budgetAllocationId = searchParams.get("budgetAllocationId");
+    if ((projectId && !isUuid(projectId)) || (budgetAllocationId && !isUuid(budgetAllocationId))) {
+      return NextResponse.json({ error: "Invalid id filter" }, { status: 400 });
+    }
+
     const accessibleProjectIds = await getAccessibleProjectIds(session.user);
 
     if (projectId) {
@@ -66,70 +72,100 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest) {
   try {
     const session = await getSession();
-    const accessError = ensureEditAccess(session?.user);
-    if (accessError) return accessError;
+    const roleError = ensureEditAccess(session?.user);
+    if (roleError) return roleError;
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const body = await request.json();
-    const {
-      projectId,
-      budgetAllocationId,
-      taskId,
-      donorId,
-      activityName,
-      amount,
-      expenditureDate,
-      description,
-    } = body;
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
+    }
+    const { projectId, amount: rawAmount, expenditureDate: rawDate } = body;
 
-    if (!projectId || amount === undefined || !expenditureDate) {
+    if (!projectId || rawAmount === undefined || !rawDate) {
       return NextResponse.json(
         { error: "projectId, amount, and expenditureDate are required" },
         { status: 400 }
       );
     }
-
-    const numericAmount = Number(amount);
-    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-      return NextResponse.json({ error: "amount must be a positive number" }, { status: 400 });
-    }
-
-    const hasProjectAccess = await canAccessProject(session.user, projectId);
-    if (!hasProjectAccess) {
+    if (typeof projectId !== "string" || !isUuid(projectId)) {
       return NextResponse.json({ error: "Project not found" }, { status: 404 });
     }
 
-    if (typeof donorId === "string" && donorId) {
-      const hasDonorAccess = await canAccessDonor(session.user, donorId);
-      if (!hasDonorAccess) {
-        return NextResponse.json({ error: "Donor not found" }, { status: 404 });
-      }
+    const amount = parseAmount(rawAmount);
+    if (amount === null) {
+      return NextResponse.json(
+        { error: "amount must be a positive number of at most 2,000,000,000" },
+        { status: 400 }
+      );
     }
 
-    const [newExpenditure] = await db
-      .insert(expenditures)
-      .values({
-        projectId,
-        budgetAllocationId: budgetAllocationId || null,
-        taskId: taskId || null,
-        donorId: donorId || null,
-        activityName: activityName || null,
-        amount: Math.round(numericAmount),
-        expenditureDate: new Date(expenditureDate),
-        description: description || null,
-        createdBy: session.userId,
-      })
-      .returning();
+    const expenditureDate = parseDateInput(rawDate);
+    if (!expenditureDate) {
+      return NextResponse.json({ error: "expenditureDate is not a valid date" }, { status: 400 });
+    }
 
-    await db
-      .update(projects)
-      .set({
-        spentBudget: sql`COALESCE(${projects.spentBudget}, 0) + ${Math.round(numericAmount)}`,
-        updatedAt: new Date(),
-      })
-      .where(eq(projects.id, projectId));
+    const activityName = parseText(body.activityName, 255);
+    if (activityName === undefined) {
+      return NextResponse.json({ error: "activityName must be text of up to 255 characters" }, { status: 400 });
+    }
+    const description = parseText(body.description, 10000);
+    if (description === undefined) {
+      return NextResponse.json({ error: "description must be text" }, { status: 400 });
+    }
+
+    const accessError = await ensureProjectManageAccess(session.user, projectId);
+    if (accessError) return accessError;
+
+    const refsResult = await resolveProjectRefs(projectId, {
+      budgetAllocationId: body.budgetAllocationId,
+      taskId: body.taskId,
+      donorId: body.donorId,
+    });
+    if (!refsResult.ok) {
+      return NextResponse.json({ error: refsResult.error }, { status: refsResult.status });
+    }
+    const { budgetAllocationId, taskId, donorId } = refsResult.refs;
+
+    let newExpenditure: typeof expenditures.$inferSelect;
+    try {
+      newExpenditure = await db.transaction(async (tx) => {
+        const [created] = await tx
+          .insert(expenditures)
+          .values({
+            projectId,
+            budgetAllocationId,
+            taskId,
+            donorId,
+            activityName,
+            amount,
+            expenditureDate,
+            description,
+            createdBy: session.userId,
+          })
+          .returning();
+
+        await tx
+          .update(projects)
+          .set({
+            spentBudget: sql`COALESCE(${projects.spentBudget}, 0) + ${amount}`,
+            updatedAt: new Date(),
+          })
+          .where(eq(projects.id, projectId));
+
+        return created;
+      });
+    } catch (error) {
+      if (pgErrorCode(error) === PG_NUMERIC_OUT_OF_RANGE) {
+        return NextResponse.json(
+          { error: "This project's total spend would exceed the largest amount the system can store." },
+          { status: 400 }
+        );
+      }
+      throw error;
+    }
 
     await logAuditEvent({
       actorUserId: session.userId,
@@ -158,7 +194,9 @@ export async function POST(request: NextRequest) {
       },
     });
 
-    return NextResponse.json({ expenditure: expenditureWithRelations }, { status: 201 });
+    const warning = await getOverBudgetWarning(projectId, budgetAllocationId);
+
+    return NextResponse.json({ expenditure: expenditureWithRelations, warning }, { status: 201 });
   } catch (error) {
     console.error("Error creating expenditure:", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });

@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { db, donors } from "@/db";
-import { desc, inArray } from "drizzle-orm";
+import { db, donors, projects } from "@/db";
+import { desc, inArray, isNotNull } from "drizzle-orm";
 import { getSession } from "@/lib/auth";
-import { ensureEditAccess, getAccessibleDonorIds } from "@/lib/rbac";
+import { ensureEditAccess, getAccessibleDonorIds, getManageableProjectIds } from "@/lib/rbac";
 import { logAuditEvent } from "@/lib/audit";
+import { findDonorWithName, parseDonorInput } from "./donor-input";
 
 export async function GET() {
   try {
@@ -22,7 +23,30 @@ export async function GET() {
       orderBy: [desc(donors.createdAt)],
     });
 
-    return NextResponse.json({ donors: allDonors });
+    const user = session.user;
+    const unmanageableDonorIds = new Set<string>();
+    if (user.role === "project_manager") {
+      const [manageableProjectIds, directLinks, projectLinks] = await Promise.all([
+        getManageableProjectIds(user),
+        db.query.projects.findMany({ where: isNotNull(projects.donorId), columns: { id: true, donorId: true } }),
+        db.query.projectDonors.findMany({ columns: { projectId: true, donorId: true } }),
+      ]);
+      const manageable = new Set(manageableProjectIds ?? []);
+      for (const link of [
+        ...directLinks.map((project) => ({ projectId: project.id, donorId: project.donorId })),
+        ...projectLinks,
+      ]) {
+        if (link.donorId && !manageable.has(link.projectId)) unmanageableDonorIds.add(link.donorId);
+      }
+    }
+
+    return NextResponse.json({
+      donors: allDonors.map((donor) => ({
+        ...donor,
+        canManage: user.role === "admin"
+          || (user.role === "project_manager" && !unmanageableDonorIds.has(donor.id)),
+      })),
+    });
   } catch (error) {
     console.error("Error fetching donors:", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
@@ -38,39 +62,32 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const body = await request.json();
-    const {
-      name,
-      type,
-      contactPerson,
-      email,
-      phone,
-      address,
-      website,
-      grantTypes,
-      focusAreas,
-      averageGrantSize,
-      notes,
-    } = body;
+    const body = await request.json().catch(() => null);
+    const parsed = parseDonorInput(body, false);
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const input = parsed.data;
 
-    if (!name || !type) {
-      return NextResponse.json({ error: "Name and type are required" }, { status: 400 });
+    if (await findDonorWithName(input.name!)) {
+      return NextResponse.json({ error: "A donor with this name already exists" }, { status: 409 });
     }
 
     const [newDonor] = await db
       .insert(donors)
       .values({
-        name,
-        type,
-        contactPerson: contactPerson || null,
-        email: email || null,
-        phone: phone || null,
-        address: address || null,
-        website: website || null,
-        grantTypes: grantTypes || null,
-        focusAreas: focusAreas || null,
-        averageGrantSize: averageGrantSize || null,
-        notes: notes || null,
+        name: input.name!,
+        type: input.type!,
+        contactPerson: input.contactPerson ?? null,
+        email: input.email ?? null,
+        phone: input.phone ?? null,
+        address: input.address ?? null,
+        website: input.website ?? null,
+        grantTypes: input.grantTypes ?? null,
+        focusAreas: input.focusAreas ?? null,
+        averageGrantSize: input.averageGrantSize ?? null,
+        notes: input.notes ?? null,
+        isActive: input.isActive ?? true,
       })
       .returning();
 
