@@ -51,6 +51,7 @@ type User = {
 type Project = {
   id: string;
   name: string;
+  managerId?: string;
 };
 
 type MilestoneSummary = {
@@ -129,6 +130,7 @@ type Task = {
     lastName: string;
   };
   documents?: Document[];
+  budgetAllocationId?: string | null;
   taskMilestones: Array<{
     milestone: MilestoneSummary;
   }>;
@@ -206,6 +208,11 @@ export default function TasksPage() {
   });
   const [projectIdError, setProjectIdError] = useState<string | null>(null);
   const [milestoneError, setMilestoneError] = useState<string | null>(null);
+  const [currentUser, setCurrentUser] = useState<{ id: string; role: string } | null>(null);
+  const [actionError, setActionError] = useState("");
+  const [editMode, setEditMode] = useState<"full" | "progress">("full");
+  const [statusDraft, setStatusDraft] = useState("");
+  const [signedDocumentUrls, setSignedDocumentUrls] = useState<Record<string, string>>({});
 
   const fetchTasks = useCallback(async () => {
     try {
@@ -234,15 +241,63 @@ export default function TasksPage() {
 
   const fetchUsers = useCallback(async () => {
     try {
-      const res = await fetch("/api/users");
+      const res = await fetch("/api/users?role=admin,project_manager,team_member");
+      if (!res.ok) {
+        setUsers([]);
+        return;
+      }
       const data = await res.json();
       if (data.users) {
-        setUsers(data.users);
+        setUsers((data.users as (User & { isActive?: boolean })[]).filter((user) => user.isActive !== false));
       }
     } catch (error) {
       console.error("Error fetching users:", error);
     }
   }, []);
+
+  const fetchCurrentUser = useCallback(async () => {
+    try {
+      const res = await fetch("/api/auth/me", { cache: "no-store" });
+      const data = await res.json();
+      if (data.user) setCurrentUser({ id: data.user.id, role: data.user.role });
+    } catch (error) {
+      console.error(error);
+    }
+  }, []);
+
+  const fetchSignedDocumentUrls = useCallback(async (taskId: string) => {
+    try {
+      const res = await fetch(`/api/tasks/${taskId}/documents`);
+      if (!res.ok) return;
+      const data = await res.json();
+      const urls: Record<string, string> = {};
+      for (const doc of (data.documents ?? []) as { id: string; url: string }[]) {
+        urls[doc.id] = doc.url;
+      }
+      setSignedDocumentUrls((current) => ({ ...current, ...urls }));
+    } catch (error) {
+      console.error(error);
+    }
+  }, []);
+
+  function canManageProjectId(projectId: string) {
+    if (!currentUser) return false;
+    if (currentUser.role === "admin") return true;
+    if (currentUser.role !== "project_manager") return false;
+    return projects.some((project) => project.id === projectId && project.managerId === currentUser.id);
+  }
+
+  function isAssignedToMe(task: Task) {
+    return Boolean(currentUser && task.assignee?.id === currentUser.id);
+  }
+
+  async function readApiError(res: Response, fallback: string) {
+    try {
+      const data = await res.json();
+      if (data && typeof data.error === "string" && data.error) return data.error as string;
+    } catch {}
+    return fallback;
+  }
 
   const loadProjectMilestones = useCallback(async (projectId: string): Promise<MilestoneSummary[]> => {
     if (!projectId) {
@@ -274,7 +329,8 @@ export default function TasksPage() {
     fetchTasks();
     fetchProjects();
     fetchUsers();
-  }, [fetchTasks, fetchProjects, fetchUsers]);
+    fetchCurrentUser();
+  }, [fetchTasks, fetchProjects, fetchUsers, fetchCurrentUser]);
 
   useEffect(() => {
     fetchTasks();
@@ -293,6 +349,7 @@ export default function TasksPage() {
     });
     setProjectIdError(null);
     setMilestoneError(null);
+    setActionError("");
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -321,7 +378,11 @@ export default function TasksPage() {
           dueDate: formData.dueDate || null,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.task) {
+        setActionError(data.error || t("site.error_creating_task").replace(/:\s*$/, ""));
+        return;
+      }
       if (data.task) {
         setTasks([data.task, ...tasks]);
         resetForm();
@@ -336,7 +397,12 @@ export default function TasksPage() {
     if (!confirm(t("site.are_you_sure_you_want_to_delete_this_task"))) return;
 
     try {
-      await fetch(`/api/tasks/${taskId}`, { method: "DELETE" });
+      const res = await fetch(`/api/tasks/${taskId}`, { method: "DELETE" });
+      if (!res.ok) {
+        setActionError(await readApiError(res, t("site.error_deleting_task").replace(/:\s*$/, "")));
+        return;
+      }
+      setActionError("");
       setTasks(tasks.filter((t) => t.id !== taskId));
       setIsDetailDialogOpen(false);
       setSelectedTask(null);
@@ -345,8 +411,11 @@ export default function TasksPage() {
     }
   }
 
-  function startEditing() {
+  function startEditing(mode: "full" | "progress" = "full") {
     if (!selectedTask) return;
+    setEditMode(mode);
+    setStatusDraft(selectedTask.status);
+    setActionError("");
     loadProjectMilestones(selectedTask.project.id);
     setFormData({
       title: selectedTask.title,
@@ -365,16 +434,19 @@ export default function TasksPage() {
   async function handleEditSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedTask) return;
-    if (formData.milestoneIds.length === 0) {
+    const progressOnly = editMode === "progress";
+    if (!progressOnly && formData.milestoneIds.length === 0) {
       setMilestoneError(t("site.link_at_least_one_milestone"));
       return;
     }
 
-    try {
-      const res = await fetch(`/api/tasks/${selectedTask.id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+    const statusIsManual = getLinkedMilestones(selectedTask).length === 0;
+    const body = progressOnly
+      ? {
+          progress: formData.progress,
+          ...(statusIsManual && statusDraft !== selectedTask.status ? { status: statusDraft } : {}),
+        }
+      : {
           title: formData.title,
           description: formData.description || null,
           projectId: formData.projectId,
@@ -383,9 +455,19 @@ export default function TasksPage() {
           dueDate: formData.dueDate || null,
           assignedTo: formData.assignedTo || null,
           milestoneIds: formData.milestoneIds,
-        }),
+        };
+
+    try {
+      const res = await fetch(`/api/tasks/${selectedTask.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.task) {
+        setActionError(data.error || t("site.error_updating_task").replace(/:\s*$/, ""));
+        return;
+      }
       if (data.task) {
         setTasks(tasks.map((t) => (t.id === data.task.id ? data.task : t)));
         setSelectedTask(data.task);
@@ -421,8 +503,11 @@ export default function TasksPage() {
           method: "POST",
           body: uploadFormData,
         });
-        const data = await res.json();
-        if (data.document) {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setActionError(`${file.name}: ${data.error || t("site.error_uploading_document").replace(/:\s*$/, "")}`);
+        }
+        if (res.ok && data.document) {
           setSelectedTask((prev) =>
             prev ? { ...prev, documents: [...(prev.documents || []), data.document] } : prev
           );
@@ -442,6 +527,8 @@ export default function TasksPage() {
         prev.map((u) => (u.name === file.name ? { ...u, progress: 100 } : u))
       );
     }
+
+    await fetchSignedDocumentUrls(selectedTask.id);
 
     setTimeout(() => {
       setUploadingFiles([]);
@@ -497,7 +584,11 @@ export default function TasksPage() {
     if (!selectedTask || !confirm(t("site.delete_this_document"))) return;
 
     try {
-      await fetch(`/api/documents/${documentId}`, { method: "DELETE" });
+      const res = await fetch(`/api/tasks/${selectedTask.id}/documents/${documentId}`, { method: "DELETE" });
+      if (!res.ok) {
+        setActionError(await readApiError(res, t("site.error_deleting_document").replace(/:\s*$/, "")));
+        return;
+      }
       setSelectedTask((prev) =>
         prev
           ? { ...prev, documents: (prev.documents || []).filter((d) => d.id !== documentId) }
@@ -518,7 +609,11 @@ export default function TasksPage() {
   function openTaskDetail(task: Task) {
     setSelectedTask(task);
     setMilestoneError(null);
+    setActionError("");
     setIsDetailDialogOpen(true);
+    if (task.documents && task.documents.length > 0) {
+      fetchSignedDocumentUrls(task.id);
+    }
   }
 
   function formatDate(date: string | null) {
@@ -538,6 +633,8 @@ export default function TasksPage() {
     { id: "completed", tasks: tasks.filter((t) => t.status === "completed") },
   ];
   const availableMilestones = formData.projectId ? (milestonesByProject[formData.projectId] ?? []) : [];
+  const manageableProjects = projects.filter((project) => canManageProjectId(project.id));
+  const canManageSelectedTask = selectedTask ? canManageProjectId(selectedTask.project.id) : false;
 
   if (loading) {
     return (
@@ -574,12 +671,14 @@ export default function TasksPage() {
                 ))}
               </SelectContent>
             </Select>
-            <Dialog open={isAddDialogOpen} onOpenChange={(open) => { setIsAddDialogOpen(open); if (!open) resetForm(); }}>
-              <DialogTrigger asChild>
-                <Button className="rounded-xl">
-                  <Plus className="h-4 w-4 mr-2" /> {t("site.create_new_task")}
-                </Button>
-              </DialogTrigger>
+            <Dialog open={isAddDialogOpen} onOpenChange={(open) => { setIsAddDialogOpen(open); setActionError(""); if (!open) resetForm(); }}>
+              {manageableProjects.length > 0 && (
+                <DialogTrigger asChild>
+                  <Button className="rounded-xl">
+                    <Plus className="h-4 w-4 mr-2" /> {t("site.create_new_task")}
+                  </Button>
+                </DialogTrigger>
+              )}
               <DialogContent className="max-w-lg">
                 <DialogHeader>
                   <DialogTitle className="font-serif text-xl">{t("site.create_new_task")}</DialogTitle>
@@ -612,7 +711,7 @@ export default function TasksPage() {
                         <SelectValue placeholder={t("site.select_project")} />
                       </SelectTrigger>
                       <SelectContent>
-                        {projects.map((project) => (
+                        {manageableProjects.map((project) => (
                           <SelectItem key={project.id} value={project.id}>
                             {project.name}
                           </SelectItem>
@@ -748,6 +847,9 @@ export default function TasksPage() {
                     ) : null}
                   </div>
 
+                  {actionError ? (
+                    <p className="text-sm text-destructive">{actionError}</p>
+                  ) : null}
                   <div className="flex gap-2 justify-end">
                     <Button type="button" variant="ghost" onClick={() => { setIsAddDialogOpen(false); resetForm(); }}>
                       {t("site.cancel")}
@@ -765,6 +867,9 @@ export default function TasksPage() {
             </Dialog>
           </div>
         </div>
+        {actionError && !isAddDialogOpen && !isDetailDialogOpen ? (
+          <p className="mt-4 text-sm text-destructive">{actionError}</p>
+        ) : null}
       </header>
 
       {/* Kanban Board */}
@@ -799,6 +904,7 @@ export default function TasksPage() {
                     >
                       <div className="flex items-start justify-between gap-2 mb-2.5">
                         <h3 className="text-sm font-medium text-foreground line-clamp-2 leading-snug">{task.title}</h3>
+                        {canManageProjectId(task.project.id) && (
                         <DropdownMenu>
                           <DropdownMenuTrigger asChild onClick={(e) => e.stopPropagation()}>
                             <Button
@@ -815,6 +921,7 @@ export default function TasksPage() {
                             </DropdownMenuItem>
                           </DropdownMenuContent>
                         </DropdownMenu>
+                        )}
                       </div>
 
                       {/* Progress bar */}
@@ -888,6 +995,7 @@ export default function TasksPage() {
         open={isDetailDialogOpen}
         onOpenChange={(open) => {
           setIsDetailDialogOpen(open);
+          setActionError("");
           if (!open) {
             setIsEditing(false);
             setMilestoneError(null);
@@ -903,7 +1011,56 @@ export default function TasksPage() {
                 </DialogTitle>
               </DialogHeader>
               
-              {isEditing ? (
+              {isEditing && editMode === "progress" ? (
+                <form onSubmit={handleEditSubmit} className="space-y-5 mt-4">
+                  <div className="space-y-2">
+                    <Label htmlFor="assignee-progress">{t("site.progress")} ({formData.progress}%)</Label>
+                    <div className="flex items-center gap-3">
+                      <input
+                        id="assignee-progress"
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={formData.progress}
+                        onChange={(e) => setFormData({ ...formData, progress: Number(e.target.value) })}
+                        className="flex-1 h-2 accent-primary"
+                      />
+                      <span className="text-sm font-medium text-foreground w-10 text-right">{formData.progress}%</span>
+                    </div>
+                  </div>
+                  {getLinkedMilestones(selectedTask).length === 0 ? (
+                    <div className="space-y-2">
+                      <Label>{t("site.status")}</Label>
+                      <Select value={statusDraft} onValueChange={setStatusDraft}>
+                        <SelectTrigger className="rounded-xl">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {Object.entries(statusConfig).map(([statusValue, config]) => (
+                            <SelectItem key={statusValue} value={statusValue}>
+                              {t(config.label)}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">{t("site.task_status_is_driven_by_linked_milestones")}</p>
+                  )}
+                  {actionError ? (
+                    <p className="text-sm text-destructive">{actionError}</p>
+                  ) : null}
+                  <div className="flex gap-2 justify-end">
+                    <Button type="button" variant="ghost" onClick={() => { setIsEditing(false); setActionError(""); }}>
+                      {t("site.cancel")}
+                    </Button>
+                    <Button type="submit" className="rounded-xl">
+                      {t("site.save_changes")}
+                    </Button>
+                  </div>
+                </form>
+              ) : isEditing ? (
                 <form onSubmit={handleEditSubmit} className="space-y-5 mt-4">
                   <div className="space-y-2">
                     <Label htmlFor="edit-title">{t("site.title")}</Label>
@@ -925,13 +1082,17 @@ export default function TasksPage() {
                         setMilestoneError(null);
                         await loadProjectMilestones(value);
                       }}
+                      disabled={Boolean(selectedTask.budgetAllocationId)}
                       required
                     >
                       <SelectTrigger className="rounded-xl">
                           <SelectValue placeholder={t("site.select_project")} />
                       </SelectTrigger>
                       <SelectContent>
-                        {projects.map((project) => (
+                        {(manageableProjects.some((project) => project.id === selectedTask.project.id)
+                          ? manageableProjects
+                          : [selectedTask.project, ...manageableProjects]
+                        ).map((project) => (
                           <SelectItem key={project.id} value={project.id}>
                             {project.name}
                           </SelectItem>
@@ -1060,6 +1221,9 @@ export default function TasksPage() {
                     ) : null}
                   </div>
 
+                  {actionError ? (
+                    <p className="text-sm text-destructive">{actionError}</p>
+                  ) : null}
                   <div className="flex gap-2 justify-end">
                     <Button type="button" variant="ghost" onClick={() => { setIsEditing(false); setMilestoneError(null); }}>
                       {t("site.cancel")}
@@ -1165,9 +1329,11 @@ export default function TasksPage() {
                   <div>
                     <div className="flex items-center justify-between mb-3">
                       <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{t("site.documents")}</p>
-                      <Button size="sm" variant="outline" onClick={() => fileInputRef.current?.click()} className="rounded-xl h-7 text-xs">
-                        <Upload className="h-3 w-3 mr-1.5" /> {t("site.upload")}
-                      </Button>
+                      {canManageSelectedTask && (
+                        <Button size="sm" variant="outline" onClick={() => fileInputRef.current?.click()} className="rounded-xl h-7 text-xs">
+                          <Upload className="h-3 w-3 mr-1.5" /> {t("site.upload")}
+                        </Button>
+                      )}
                       <input
                         ref={fileInputRef}
                         type="file"
@@ -1177,6 +1343,7 @@ export default function TasksPage() {
                       />
                     </div>
 
+                    {canManageSelectedTask && (
                     <div className="mb-3 rounded-xl border border-border/70 bg-muted/20 p-3">
                       <div className="space-y-3">
                         <div className="grid gap-2 sm:grid-cols-[1fr_auto] sm:items-end">
@@ -1215,6 +1382,7 @@ export default function TasksPage() {
                         )}
                       </div>
                     </div>
+                    )}
 
                     {uploadingFiles.length > 0 && (
                       <div className="space-y-2 mb-3">
@@ -1251,14 +1419,18 @@ export default function TasksPage() {
                           <div key={doc.id} className="flex items-center gap-2.5 p-2.5 hover:bg-muted/40 rounded-xl group transition-colors">
                             <FileText className="h-4 w-4 text-muted-foreground shrink-0" />
                             <div className="flex-1 min-w-0">
-                              <a
-                                href={doc.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="text-sm font-medium text-foreground hover:text-primary truncate block transition-colors"
-                              >
-                                {doc.name}
-                              </a>
+                              {signedDocumentUrls[doc.id] ? (
+                                <a
+                                  href={signedDocumentUrls[doc.id]}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="text-sm font-medium text-foreground hover:text-primary truncate block transition-colors"
+                                >
+                                  {doc.name}
+                                </a>
+                              ) : (
+                                <span className="text-sm font-medium text-foreground truncate block">{doc.name}</span>
+                              )}
                               <p className="text-[11px] text-muted-foreground">
                                 {formatFileSize(doc.size)} · {formatDate(doc.createdAt)}
                               </p>
@@ -1281,39 +1453,48 @@ export default function TasksPage() {
                                 </div>
                               )}
                             </div>
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              className="opacity-0 group-hover:opacity-100 h-6 w-6 text-destructive transition-opacity"
-                              onClick={() => handleDeleteDocument(doc.id)}
-                            >
-                              <X className="h-3 w-3" />
-                            </Button>
+                            {canManageSelectedTask && (
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                className="opacity-0 group-hover:opacity-100 h-6 w-6 text-destructive transition-opacity"
+                                onClick={() => handleDeleteDocument(doc.id)}
+                              >
+                                <X className="h-3 w-3" />
+                              </Button>
+                            )}
                           </div>
                         );})}
                       </div>
                     )}
                   </div>
 
-                  {/* Actions */}
+                  {actionError ? (
+                    <p className="text-sm text-destructive">{actionError}</p>
+                  ) : null}
+
+                  {(canManageSelectedTask || isAssignedToMe(selectedTask)) && (
                   <div className="flex gap-2 pt-4 border-t border-border">
                     <Button
                       variant="outline"
                       size="sm"
-                      onClick={startEditing}
+                      onClick={() => startEditing(canManageSelectedTask ? "full" : "progress")}
                       className="rounded-xl"
                     >
-                      <Edit className="h-3.5 w-3.5 mr-1.5" /> {t("site.edit")}
+                      <Edit className="h-3.5 w-3.5 mr-1.5" /> {t(canManageSelectedTask ? "site.edit" : "site.progress")}
                     </Button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => handleDelete(selectedTask.id)}
-                      className="ml-auto text-destructive hover:text-destructive hover:bg-rose-pale rounded-xl"
-                    >
-                      <Trash2 className="h-3.5 w-3.5 mr-1.5" /> {t("site.delete")}
-                    </Button>
+                    {canManageSelectedTask && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => handleDelete(selectedTask.id)}
+                        className="ml-auto text-destructive hover:text-destructive hover:bg-rose-pale rounded-xl"
+                      >
+                        <Trash2 className="h-3.5 w-3.5 mr-1.5" /> {t("site.delete")}
+                      </Button>
+                    )}
                   </div>
+                  )}
                 </div>
               )}
             </>

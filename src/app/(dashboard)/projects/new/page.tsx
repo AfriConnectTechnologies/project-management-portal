@@ -95,6 +95,14 @@ type ImportPreview = {
     activityName: string;
     plannedAmount: number;
   }>;
+  currencyConversion?: { from: string; rate: number; source: string } | null;
+  skippedRowCount?: number;
+  skippedRows?: Array<{
+    sheet: string;
+    row: number;
+    label: string;
+    reason: string;
+  }>;
 };
 
 const STEPS = [
@@ -200,6 +208,8 @@ export default function NewProjectPage() {
   const [taskInputs, setTaskInputs] = useState<TaskInput[]>([]);
   const [donors, setDonors] = useState<Donor[]>([]);
   const [users, setUsers] = useState<UserOption[]>([]);
+  const [managerUsers, setManagerUsers] = useState<UserOption[]>([]);
+  const [createdProjectId, setCreatedProjectId] = useState<string | null>(null);
   const [selectedDonorIds, setSelectedDonorIds] = useState<string[]>([]);
 
   const [formData, setFormData] = useState({
@@ -224,9 +234,23 @@ export default function NewProjectPage() {
 
   const fetchUsers = useCallback(async () => {
     try {
-      const res = await fetch("/api/users");
-      const data = await res.json();
-      if (data.users) setUsers(data.users);
+      const [managerRes, assigneeRes] = await Promise.all([
+        fetch("/api/users?role=admin,project_manager"),
+        fetch("/api/users?role=admin,project_manager,team_member"),
+      ]);
+      const activeOnly = (list: (UserOption & { isActive?: boolean })[]) => list.filter((user) => user.isActive !== false);
+      if (managerRes.ok) {
+        const managerData = await managerRes.json();
+        if (managerData.users) setManagerUsers(activeOnly(managerData.users));
+      } else {
+        setManagerUsers([]);
+      }
+      if (assigneeRes.ok) {
+        const assigneeData = await assigneeRes.json();
+        if (assigneeData.users) setUsers(activeOnly(assigneeData.users));
+      } else {
+        setUsers([]);
+      }
     } catch (err) {
       console.error(t("site.error_fetching_users"), err);
     }
@@ -484,6 +508,10 @@ export default function NewProjectPage() {
   }
 
   async function handleSubmit() {
+    if (createdProjectId) {
+      router.push(`/projects/${createdProjectId}`);
+      return;
+    }
     setError(null);
     setLoading(true);
 
@@ -514,6 +542,8 @@ export default function NewProjectPage() {
       if (!res.ok) throw new Error(data.error || t("site.failed_to_create_project"));
 
       const projectId = data.project.id;
+      setCreatedProjectId(projectId);
+      const followUpErrors: string[] = [];
       const createdMilestones: Array<{ id: string }> = Array.isArray(data.milestones) ? data.milestones : [];
       const milestoneIdMap = new Map(
         validMilestones.map((milestone, index) => [milestone.id, createdMilestones[index]?.id ?? ""])
@@ -540,8 +570,8 @@ export default function NewProjectPage() {
           }),
         });
         if (!taskRes.ok) {
-          const taskData = await taskRes.json();
-          throw new Error(taskData.error || t("site.failed_to_add_task"));
+          const taskData = await taskRes.json().catch(() => ({}));
+          followUpErrors.push(`${task.title}: ${taskData.error || t("site.failed_to_add_task")}`);
         }
       }
 
@@ -552,11 +582,20 @@ export default function NewProjectPage() {
           if (locationPayload) {
             uploadFormData.append("locationMetadata", locationPayload);
           }
-          await fetch(`/api/projects/${projectId}/documents`, {
+          const uploadRes = await fetch(`/api/projects/${projectId}/documents`, {
             method: "POST",
             body: uploadFormData,
           });
+          if (!uploadRes.ok) {
+            const uploadData = await uploadRes.json().catch(() => ({}));
+            followUpErrors.push(`${file.name}: ${uploadData.error || t("site.failed_to_upload_document")}`);
+          }
         }
+      }
+
+      if (followUpErrors.length > 0) {
+        setError(followUpErrors.join("\n"));
+        return;
       }
 
       router.push(`/projects/${projectId}`);
@@ -580,7 +619,7 @@ export default function NewProjectPage() {
   }
 
   function getSelectedManager(): UserOption | undefined {
-    return users.find((u) => u.id === formData.managerId);
+    return managerUsers.find((u) => u.id === formData.managerId);
   }
 
   function getUserName(userId: string): string {
@@ -671,7 +710,7 @@ export default function NewProjectPage() {
       </nav>
 
       {error && (
-        <div className="mb-6 p-4 text-sm text-destructive bg-rose-pale border border-rose-muted/20 rounded-xl">
+        <div className="mb-6 p-4 text-sm text-destructive bg-rose-pale border border-rose-muted/20 rounded-xl whitespace-pre-line">
           {error}
         </div>
       )}
@@ -797,6 +836,24 @@ export default function NewProjectPage() {
                       ))}
                     </div>
                   </div>
+
+                  {importPreview.skippedRowCount ? (
+                    <div className="mt-6 rounded-2xl border border-amber-warm/40 bg-amber-pale/40 p-4">
+                      <p className="text-sm font-medium text-foreground">
+                        {t("site.import_skipped_rows", {
+                          count: importPreview.skippedRowCount,
+                          defaultValue: "{{count}} row(s) in the workbook were not imported:",
+                        })}
+                      </p>
+                      <ul className="mt-2 space-y-1 text-xs text-muted-foreground">
+                        {(importPreview.skippedRows ?? []).map((skipped) => (
+                          <li key={`${skipped.sheet}-${skipped.row}-${skipped.label}`}>
+                            {skipped.sheet} #{skipped.row} · {skipped.label}: {skipped.reason}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
                 </div>
 
                 <div className="flex flex-col gap-4">
@@ -818,6 +875,15 @@ export default function NewProjectPage() {
                       <div className="mt-2 text-base font-semibold leading-snug text-foreground">
                         {formatCurrency(importPreview.totalBudget, "ETB")}
                       </div>
+                      {importPreview.currencyConversion && (
+                        <div className="mt-1 text-xs text-muted-foreground">
+                          {t("site.import_converted_from", {
+                            defaultValue: "Converted from {{currency}} at {{rate}} ETB per {{currency}}",
+                            currency: importPreview.currencyConversion.from,
+                            rate: importPreview.currencyConversion.rate.toFixed(2),
+                          })}
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -901,7 +967,7 @@ export default function NewProjectPage() {
                     <SelectValue placeholder={t("site.select_project_manager_defaults_to_you")} />
                   </SelectTrigger>
                   <SelectContent>
-                    {users.map((user) => (
+                    {managerUsers.map((user) => (
                       <SelectItem key={user.id} value={user.id}>
                         {user.firstName} {user.lastName} ({getRoleLabel(user.role)})
                       </SelectItem>
@@ -1102,6 +1168,7 @@ export default function NewProjectPage() {
                     <Label>{t("site.title")}</Label>
                     <Input
                       placeholder={t("site.task_title")}
+                      maxLength={255}
                       value={task.title}
                       onChange={(e) =>
                         updateTask(index, "title", e.target.value)

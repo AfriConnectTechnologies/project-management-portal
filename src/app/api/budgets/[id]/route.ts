@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
-import { db, budgetAllocations, tasks } from "@/db";
-import { eq } from "drizzle-orm";
+import { db, budgetAllocations, expenditures, projects, tasks } from "@/db";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { getSession } from "@/lib/auth";
-import { canAccessProject, ensureEditAccess } from "@/lib/rbac";
+import { canAccessProject, ensureProjectManageAccess } from "@/lib/rbac";
 import { logAuditEvent } from "@/lib/audit";
-import { buildBudgetLineTaskDescription, buildBudgetLineTaskTitle } from "@/lib/budget-line-tasks";
-import { getActiveUserById } from "@/lib/users";
+import { buildBudgetLineTaskTitle } from "@/lib/budget-line-tasks";
+import { isEligibleAssignee } from "@/lib/project-people";
+import { isUuid, parseAmount, parseText } from "@/lib/validation";
 
 export async function PUT(
   request: NextRequest,
@@ -13,13 +14,14 @@ export async function PUT(
 ) {
   try {
     const session = await getSession();
-    const accessError = ensureEditAccess(session?.user);
-    if (accessError) return accessError;
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
     const { id } = await params;
+    if (!isUuid(id)) {
+      return NextResponse.json({ error: "Budget allocation not found" }, { status: 404 });
+    }
     const existingBudgetAllocation = await db.query.budgetAllocations.findFirst({
       where: eq(budgetAllocations.id, id),
       with: {
@@ -35,25 +37,36 @@ export async function PUT(
     if (!hasAccess) {
       return NextResponse.json({ error: "Budget allocation not found" }, { status: 404 });
     }
+    const accessError = await ensureProjectManageAccess(session.user, existingBudgetAllocation.projectId);
+    if (accessError) return accessError;
 
-    const body = await request.json();
+    const rawBody = await request.json().catch(() => null);
+    const body = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody) ? (rawBody as Record<string, unknown>) : {};
     const updateData: Record<string, unknown> = {
       updatedAt: new Date(),
     };
     const assignedToProvided = Object.prototype.hasOwnProperty.call(body, "assignedTo");
 
-    if (typeof body.activityName === "string" && body.activityName.trim()) {
-      updateData.activityName = body.activityName.trim();
+    if (body.activityName !== undefined) {
+      const activityName = parseText(body.activityName, 255);
+      if (!activityName) {
+        return NextResponse.json({ error: "Activity name is required (max 255 characters)" }, { status: 400 });
+      }
+      updateData.activityName = activityName;
     }
 
-    if (typeof body.notes === "string") {
-      updateData.notes = body.notes.trim();
+    if (body.notes !== undefined) {
+      const notes = parseText(body.notes, 20000);
+      if (notes === undefined) {
+        return NextResponse.json({ error: "Invalid notes" }, { status: 400 });
+      }
+      updateData.notes = notes;
     }
 
     if (body.plannedAmount !== undefined) {
-      const plannedAmount = Math.round(Number(body.plannedAmount));
-      if (!Number.isFinite(plannedAmount) || plannedAmount <= 0) {
-        return NextResponse.json({ error: "plannedAmount must be a positive number" }, { status: 400 });
+      const plannedAmount = parseAmount(body.plannedAmount);
+      if (plannedAmount === null) {
+        return NextResponse.json({ error: "Planned amount must be a whole amount between 1 and 2,000,000,000" }, { status: 400 });
       }
       updateData.plannedAmount = plannedAmount;
     }
@@ -65,8 +78,8 @@ export async function PUT(
       ["q4Amount", body.q4Amount],
     ] as const) {
       if (rawValue === undefined) continue;
-      const value = Math.round(Number(rawValue));
-      if (!Number.isFinite(value) || value < 0) {
+      const value = rawValue === null || rawValue === "" ? 0 : parseAmount(rawValue, { allowZero: true });
+      if (value === null) {
         return NextResponse.json({ error: `${key} must be zero or a positive number` }, { status: 400 });
       }
       updateData[key] = value;
@@ -79,11 +92,12 @@ export async function PUT(
 
       const normalizedAssignedTo = typeof body.assignedTo === "string" ? body.assignedTo.trim() || null : null;
 
-      if (normalizedAssignedTo) {
-        const assignedUser = await getActiveUserById(normalizedAssignedTo);
-        if (!assignedUser) {
-          return NextResponse.json({ error: "assignedTo must reference an active user" }, { status: 400 });
-        }
+      if (
+        normalizedAssignedTo
+        && normalizedAssignedTo !== existingBudgetAllocation.assignedTo
+        && !(await isEligibleAssignee(normalizedAssignedTo))
+      ) {
+        return NextResponse.json({ error: "Assignee must be an active staff user (not a donor)" }, { status: 400 });
       }
 
       updateData.assignedTo = normalizedAssignedTo;
@@ -112,6 +126,44 @@ export async function PUT(
       );
     }
 
+    if (plannedAmount !== existingBudgetAllocation.plannedAmount) {
+      const [{ spent }] = await db
+        .select({ spent: sql<string>`coalesce(sum(${expenditures.amount}), 0)` })
+        .from(expenditures)
+        .where(eq(expenditures.budgetAllocationId, id));
+      if (plannedAmount < Number(spent)) {
+        return NextResponse.json(
+          {
+            error: `Planned amount cannot be less than the ${Number(spent).toLocaleString("en-US")} already spent on this line.`,
+          },
+          { status: 400 }
+        );
+      }
+
+      const project = await db.query.projects.findFirst({
+        where: eq(projects.id, existingBudgetAllocation.projectId),
+        columns: { totalBudget: true },
+      });
+      const totalBudget = project?.totalBudget ?? 0;
+      if (totalBudget > 0 && plannedAmount > existingBudgetAllocation.plannedAmount) {
+        const [{ allocated }] = await db
+          .select({ allocated: sql<string>`coalesce(sum(${budgetAllocations.plannedAmount}), 0)` })
+          .from(budgetAllocations)
+          .where(and(
+            eq(budgetAllocations.projectId, existingBudgetAllocation.projectId),
+            ne(budgetAllocations.id, id),
+          ));
+        if (Number(allocated) + plannedAmount > totalBudget) {
+          return NextResponse.json(
+            {
+              error: `Budget lines would total ${(Number(allocated) + plannedAmount).toLocaleString("en-US")}, more than the project budget of ${totalBudget.toLocaleString("en-US")}.`,
+            },
+            { status: 400 }
+          );
+        }
+      }
+    }
+
     const [updatedBudgetAllocation] = await db.transaction(async (tx) => {
       const [nextBudgetAllocation] = await tx
         .update(budgetAllocations)
@@ -119,28 +171,15 @@ export async function PUT(
         .where(eq(budgetAllocations.id, id))
         .returning();
 
-      const taskValues = {
-        projectId: nextBudgetAllocation.projectId,
-        budgetAllocationId: nextBudgetAllocation.id,
-        title: buildBudgetLineTaskTitle(nextBudgetAllocation.activityName),
-        description: buildBudgetLineTaskDescription(nextBudgetAllocation.notes),
-        assignedTo: nextBudgetAllocation.assignedTo ?? null,
-        createdBy: session.userId,
-      };
-
-      await tx
-        .insert(tasks)
-        .values(taskValues)
-        .onConflictDoUpdate({
-          target: tasks.budgetAllocationId,
-          set: {
-            projectId: taskValues.projectId,
-            title: taskValues.title,
-            description: taskValues.description,
-            assignedTo: taskValues.assignedTo,
-            updatedAt: new Date(),
-          },
-        });
+      const linkedTask = existingBudgetAllocation.task;
+      const previousTitle = buildBudgetLineTaskTitle(existingBudgetAllocation.activityName);
+      const nextTitle = buildBudgetLineTaskTitle(nextBudgetAllocation.activityName);
+      if (linkedTask && nextTitle !== previousTitle && linkedTask.title === previousTitle) {
+        await tx
+          .update(tasks)
+          .set({ title: nextTitle, updatedAt: new Date() })
+          .where(eq(tasks.id, linkedTask.id));
+      }
 
       return [nextBudgetAllocation] as const;
     });

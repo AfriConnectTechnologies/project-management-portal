@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { db, projectDocuments } from "@/db";
 import { eq } from "drizzle-orm";
 import { getSession } from "@/lib/auth";
-import { ensureEditAccess } from "@/lib/rbac";
+import { canAccessProject, ensureProjectManageAccess } from "@/lib/rbac";
+import { isUuid } from "@/lib/validation";
 import { logAuditEvent } from "@/lib/audit";
 import { r2Client, R2_BUCKET } from "@/lib/storage";
 import { DeleteObjectCommand } from "@aws-sdk/client-s3";
@@ -10,21 +11,24 @@ import { DeleteObjectCommand } from "@aws-sdk/client-s3";
 export async function DELETE(request: NextRequest, { params }: { params: Promise<{ documentId: string }> }) {
   try {
     const session = await getSession();
-    const accessError = ensureEditAccess(session?.user);
-    if (accessError) return accessError;
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
     const { documentId } = await params;
+    if (!isUuid(documentId)) {
+      return NextResponse.json({ error: "Document not found" }, { status: 404 });
+    }
 
     const document = await db.query.projectDocuments.findFirst({
       where: eq(projectDocuments.id, documentId),
     });
 
-    if (!document) {
+    if (!document || !(await canAccessProject(session.user, document.projectId))) {
       return NextResponse.json({ error: "Document not found" }, { status: 404 });
     }
+    const accessError = await ensureProjectManageAccess(session.user, document.projectId);
+    if (accessError) return accessError;
 
     const key = document.url.includes("/uploads/")
       ? document.url.replace(/^\/uploads\//, "")
@@ -37,8 +41,9 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
           Key: key,
         })
       );
-    } catch {
-      console.error("Failed to delete file from R2");
+    } catch (storageError) {
+      console.error("Failed to delete file from R2:", storageError);
+      return NextResponse.json({ error: "Could not delete the file from storage. Try again." }, { status: 502 });
     }
 
     await db.delete(projectDocuments).where(eq(projectDocuments.id, documentId));

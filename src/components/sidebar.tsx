@@ -46,16 +46,17 @@ type NavItem = {
   href: string;
   icon: React.ElementType;
   adminOnly?: boolean;
+  hiddenForDonor?: boolean;
 };
 
 const navItems: NavItem[] = [
   { titleKey: "sidebar.dashboard", href: "/dashboard", icon: LayoutDashboard },
   { titleKey: "sidebar.projects", href: "/projects", icon: FolderKanban },
   { titleKey: "sidebar.tasks", href: "/tasks", icon: CheckSquare },
-  { titleKey: "sidebar.procurement", href: "/procurement", icon: ShoppingCart },
-  { titleKey: "sidebar.donors", href: "/donors", icon: Users },
-  { titleKey: "sidebar.proposals", href: "/proposals", icon: FileText },
-  { titleKey: "sidebar.financials", href: "/financials", icon: HandCoins },
+  { titleKey: "sidebar.procurement", href: "/procurement", icon: ShoppingCart, hiddenForDonor: true },
+  { titleKey: "sidebar.donors", href: "/donors", icon: Users, hiddenForDonor: true },
+  { titleKey: "sidebar.proposals", href: "/proposals", icon: FileText, hiddenForDonor: true },
+  { titleKey: "sidebar.financials", href: "/financials", icon: HandCoins, hiddenForDonor: true },
   { titleKey: "sidebar.reports", href: "/reports", icon: FileBarChart },
   { titleKey: "sidebar.profile", href: "/profile", icon: UserCog },
   { titleKey: "sidebar.users", href: "/users", icon: ShieldCheck, adminOnly: true },
@@ -182,7 +183,7 @@ export function Sidebar({ onLogout, userEmail, userName, userRole }: SidebarProp
         </div>
 
         <nav className="flex-1 overflow-y-auto space-y-0.5 py-4 px-3">
-          {navItems.filter((item) => !item.adminOnly || userRole === "admin").map((item) => {
+          {navItems.filter((item) => (!item.adminOnly || userRole === "admin") && !(item.hiddenForDonor && userRole === "donor")).map((item) => {
             const isActive =
               item.href === "/dashboard"
                 ? pathname === "/dashboard"

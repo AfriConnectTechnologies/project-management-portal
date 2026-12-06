@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { ProfileRole, SessionUser } from "@/lib/auth";
 import { db, procurementRequests, projectDonors, projectMembers, projects, proposals, tasks } from "@/db";
 
@@ -53,6 +53,43 @@ export async function canAccessProject(user: SessionUser, projectId: string): Pr
   return accessibleProjectIds === null || accessibleProjectIds.includes(projectId);
 }
 
+// Members and task assignees can read a project; only its manager (or an admin) may change it.
+export async function getManageableProjectIds(user: SessionUser): Promise<string[] | null> {
+  if (user.role === "admin") {
+    return null;
+  }
+  if (user.role !== "project_manager") {
+    return [];
+  }
+
+  const managedProjects = await db.query.projects.findMany({
+    where: eq(projects.managerId, user.id),
+    columns: { id: true },
+  });
+  return managedProjects.map((project) => project.id);
+}
+
+export async function canManageProject(user: SessionUser, projectId: string): Promise<boolean> {
+  const manageableProjectIds = await getManageableProjectIds(user);
+  return manageableProjectIds === null || manageableProjectIds.includes(projectId);
+}
+
+export async function ensureProjectManageAccess(
+  user: SessionUser | null | undefined,
+  projectId: string
+): Promise<NextResponse | null> {
+  const accessError = ensureEditAccess(user);
+  if (accessError || !user) return accessError;
+
+  if (!(await canAccessProject(user, projectId))) {
+    return NextResponse.json({ error: "Project not found" }, { status: 404 });
+  }
+  if (!(await canManageProject(user, projectId))) {
+    return NextResponse.json({ error: "Only the project's manager can change it" }, { status: 403 });
+  }
+  return null;
+}
+
 export async function canAccessTask(user: SessionUser, taskId: string): Promise<boolean> {
   if (user.role === "admin") {
     return true;
@@ -75,8 +112,10 @@ export async function getAccessibleProcurementRequestIds(user: SessionUser): Pro
     return null;
   }
 
+  // A requester keeps access only to requests that are not tied to a project; project-bound
+  // requests follow project access so removing someone from a project also revokes control.
   const accessibleProjectIds = await getAccessibleProjectIds(user);
-  const [projectRequests, ownRequests] = await Promise.all([
+  const [projectRequests, ownUnassignedRequests] = await Promise.all([
     accessibleProjectIds && accessibleProjectIds.length > 0
       ? db.query.procurementRequests.findMany({
           where: inArray(procurementRequests.projectId, accessibleProjectIds),
@@ -84,14 +123,14 @@ export async function getAccessibleProcurementRequestIds(user: SessionUser): Pro
         })
       : Promise.resolve([]),
     db.query.procurementRequests.findMany({
-      where: eq(procurementRequests.requesterId, user.id),
+      where: and(eq(procurementRequests.requesterId, user.id), isNull(procurementRequests.projectId)),
       columns: { id: true },
     }),
   ]);
 
   return Array.from(new Set([
     ...projectRequests.map((request) => request.id),
-    ...ownRequests.map((request) => request.id),
+    ...ownUnassignedRequests.map((request) => request.id),
   ]));
 }
 
@@ -135,7 +174,8 @@ export async function canAccessProposal(user: SessionUser, proposalId: string): 
 }
 
 export async function getAccessibleDonorIds(user: SessionUser): Promise<string[] | null> {
-  if (user.role === "admin") {
+  // The donor list is the ministry's shared directory: project managers need all of it to link donors.
+  if (user.role === "admin" || user.role === "project_manager") {
     return null;
   }
 
@@ -176,4 +216,34 @@ export async function getAccessibleDonorIds(user: SessionUser): Promise<string[]
 export async function canAccessDonor(user: SessionUser, donorId: string): Promise<boolean> {
   const accessibleDonorIds = await getAccessibleDonorIds(user);
   return accessibleDonorIds === null || accessibleDonorIds.includes(donorId);
+}
+
+// A shared donor can only be changed by an admin; a project manager may change a donor only while
+// every project it funds is one they manage, so one PM cannot rename or delete another PM's donor.
+export async function canManageDonor(user: SessionUser, donorId: string): Promise<boolean> {
+  if (user.role === "admin") {
+    return true;
+  }
+  if (user.role !== "project_manager") {
+    return false;
+  }
+
+  const [manageableProjectIds, directProjects, linkedProjects, donorProposals] = await Promise.all([
+    getManageableProjectIds(user),
+    db.query.projects.findMany({ where: eq(projects.donorId, donorId), columns: { id: true } }),
+    db.query.projectDonors.findMany({ where: eq(projectDonors.donorId, donorId), columns: { projectId: true } }),
+    db.query.proposals.findMany({ where: eq(proposals.donorId, donorId), columns: { projectId: true, createdBy: true } }),
+  ]);
+  if (manageableProjectIds === null) {
+    return true;
+  }
+
+  const fundedProjectIds = [
+    ...directProjects.map((project) => project.id),
+    ...linkedProjects.map((link) => link.projectId),
+  ];
+  const proposalsAreOwn = donorProposals.every((proposal) =>
+    proposal.projectId ? manageableProjectIds.includes(proposal.projectId) : proposal.createdBy === user.id
+  );
+  return proposalsAreOwn && fundedProjectIds.every((projectId) => manageableProjectIds.includes(projectId));
 }

@@ -2,10 +2,14 @@ import { NextRequest, NextResponse } from "next/server";
 import { db, milestones, taskMilestones, tasks } from "@/db";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { getSession } from "@/lib/auth";
-import { canAccessProject, ensureEditAccess, getAccessibleProjectIds } from "@/lib/rbac";
+import { canAccessProject, ensureProjectManageAccess, getAccessibleProjectIds } from "@/lib/rbac";
+import { isUuid, parseDateInput, parseText } from "@/lib/validation";
+import { isEligibleAssignee } from "@/lib/project-people";
 import { logAuditEvent } from "@/lib/audit";
 import { createNotification } from "@/lib/notifications";
 import { buildDerivedTaskFields, normalizeMilestoneIds } from "@/lib/task-automation";
+
+const TASK_PRIORITIES: ReadonlySet<string> = new Set(["low", "medium", "high", "urgent"]);
 
 const TASK_WITH_RELATIONS = {
   assignee: {
@@ -45,8 +49,7 @@ export async function GET(request: NextRequest) {
     const accessibleProjectIds = await getAccessibleProjectIds(session.user);
 
     if (projectId) {
-      const hasAccess = await canAccessProject(session.user, projectId);
-      if (!hasAccess) {
+      if (!isUuid(projectId) || !(await canAccessProject(session.user, projectId))) {
         return NextResponse.json({ error: "Project not found" }, { status: 404 });
       }
     }
@@ -78,22 +81,22 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest) {
   try {
     const session = await getSession();
-    const accessError = ensureEditAccess(session?.user);
-    if (accessError) return accessError;
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const body = await request.json();
+    const body = await request.json().catch(() => null);
     const payload =
       body && typeof body === "object" && !Array.isArray(body)
         ? (body as Record<string, unknown>)
         : {};
     const projectId = typeof payload.projectId === "string" ? payload.projectId : "";
-    const title = typeof payload.title === "string" ? payload.title : "";
-    const description = typeof payload.description === "string" ? payload.description : null;
-    const priority = typeof payload.priority === "string" ? payload.priority : null;
-    const dueDate = typeof payload.dueDate === "string" ? payload.dueDate : null;
+    const title = parseText(payload.title, 255);
+    const description = parseText(payload.description, 20000);
+    const priority = payload.priority === undefined || payload.priority === null || payload.priority === ""
+      ? "medium"
+      : payload.priority;
+    const dueDate = parseDateInput(payload.dueDate);
     const assignedTo =
       typeof payload.assignedTo === "string" && payload.assignedTo
         ? payload.assignedTo
@@ -101,17 +104,36 @@ export async function POST(request: NextRequest) {
     const progress = typeof payload.progress === "number" ? payload.progress : 0;
     const milestoneIds = normalizeMilestoneIds(payload.milestoneIds);
 
-    if (!projectId || !title) {
-      return NextResponse.json({ error: "Project ID and title are required" }, { status: 400 });
+    if (!isUuid(projectId)) {
+      return NextResponse.json({ error: "A valid project is required" }, { status: 400 });
+    }
+    const accessError = await ensureProjectManageAccess(session.user, projectId);
+    if (accessError) return accessError;
+
+    if (!title) {
+      return NextResponse.json({ error: "Task title is required (max 255 characters)" }, { status: 400 });
+    }
+    if (description === undefined) {
+      return NextResponse.json({ error: "Invalid description" }, { status: 400 });
+    }
+    if (typeof priority !== "string" || !TASK_PRIORITIES.has(priority)) {
+      return NextResponse.json({ error: "Priority must be low, medium, high or urgent" }, { status: 400 });
+    }
+    if (dueDate === undefined) {
+      return NextResponse.json({ error: "Invalid due date" }, { status: 400 });
+    }
+    if (payload.assignedTo !== undefined && payload.assignedTo !== null && typeof payload.assignedTo !== "string") {
+      return NextResponse.json({ error: "Invalid assignee" }, { status: 400 });
+    }
+    if (assignedTo && !(await isEligibleAssignee(assignedTo))) {
+      return NextResponse.json({ error: "Assignee must be an active staff user (not a donor)" }, { status: 400 });
     }
 
     if (milestoneIds === null || milestoneIds.length === 0) {
       return NextResponse.json({ error: "At least one milestone must be linked" }, { status: 400 });
     }
-
-    const hasAccess = await canAccessProject(session.user, projectId);
-    if (!hasAccess) {
-      return NextResponse.json({ error: "Project not found" }, { status: 404 });
+    if (!milestoneIds.every((milestoneId) => isUuid(milestoneId))) {
+      return NextResponse.json({ error: "Milestones must belong to the selected project" }, { status: 400 });
     }
 
     const linkedMilestones = await db.query.milestones.findMany({
@@ -139,8 +161,8 @@ export async function POST(request: NextRequest) {
           title,
           description,
           status: derivedFields.status,
-          priority: priority || "medium",
-          dueDate: dueDate ? new Date(dueDate) : null,
+          priority,
+          dueDate,
           assignedTo,
           progress: derivedFields.progress,
           completedAt: derivedFields.completedAt,

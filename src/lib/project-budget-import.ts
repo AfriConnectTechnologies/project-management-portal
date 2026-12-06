@@ -1,5 +1,7 @@
 import "server-only";
+import { getEtbRate } from "@/lib/exchange-rates";
 import type { ReportingTemplateValue } from "@/lib/reports/template-data";
+import { MAX_AMOUNT } from "@/lib/validation";
 
 // `exceljs` is already used elsewhere in the app at runtime, but this project
 // does not currently have full module typings available for it.
@@ -55,6 +57,15 @@ type ParsedReportingDefaults = {
   procurementNotes: string | null;
 };
 
+export class ImportError extends Error {}
+
+export type SkippedImportRow = {
+  sheet: string;
+  row: number;
+  label: string;
+  reason: string;
+};
+
 export type ParsedProjectImport = {
   name: string;
   description: string | null;
@@ -65,6 +76,8 @@ export type ParsedProjectImport = {
   templateLabel: string;
   reportingDefaults: ParsedReportingDefaults;
   allocations: ParsedBudgetAllocation[];
+  skippedRows: SkippedImportRow[];
+  currencyConversion?: { from: "USD" | "EUR"; rate: number; source: "live" | "configured" };
 };
 
 type RowContext = {
@@ -132,16 +145,91 @@ function normalizeText(value: unknown): string {
   return String(value).trim();
 }
 
+// Accepts "1,234.50", "1.234,50", "1 234,50" and "(500)"; returns null for anything ambiguous or non-numeric.
+function parseNumberText(text: string): number | null {
+  let normalized = text.replace(/[\s\u00a0']/g, "").replace(/^(ETB|USD|EUR|BIRR|BR|\$|€)/i, "").replace(/(ETB|USD|EUR|BIRR|BR)$/i, "");
+  let sign = 1;
+  const accountingNegative = normalized.match(/^\((.*)\)$/);
+  if (accountingNegative) {
+    normalized = accountingNegative[1];
+    sign = -1;
+  }
+  if (!normalized) return null;
+
+  const lastComma = normalized.lastIndexOf(",");
+  const lastDot = normalized.lastIndexOf(".");
+  if (lastComma >= 0 && lastDot >= 0) {
+    normalized = lastComma > lastDot
+      ? normalized.replace(/\./g, "").replace(",", ".")
+      : normalized.replace(/,/g, "");
+  } else if (lastComma >= 0) {
+    if (/^-?\d{1,3}(,\d{3})+$/.test(normalized)) {
+      normalized = normalized.replace(/,/g, "");
+    } else if (/^-?\d+,\d+$/.test(normalized)) {
+      normalized = normalized.replace(",", ".");
+    } else {
+      return null;
+    }
+  } else if ((normalized.match(/\./g) ?? []).length > 1) {
+    if (!/^-?\d{1,3}(\.\d{3})+$/.test(normalized)) return null;
+    normalized = normalized.replace(/\./g, "");
+  }
+
+  if (!/^-?\d+(\.\d+)?$/.test(normalized)) return null;
+  const parsed = Number(normalized) * sign;
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function isFormulaWithoutResult(value: unknown): boolean {
+  return Boolean(
+    value
+    && typeof value === "object"
+    && ("formula" in value || "sharedFormula" in value)
+    && (!("result" in value) || value.result === null || value.result === undefined)
+  );
+}
+
 function getNumericCellValue(value: unknown): number | null {
   if (value === null || value === undefined || value === "") return null;
   if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "object" && "result" in value && typeof value.result === "number" && Number.isFinite(value.result)) {
-    return value.result;
+  if (typeof value === "object" && "result" in value) {
+    const result = (value as { result: unknown }).result;
+    if (typeof result === "number") return Number.isFinite(result) ? result : null;
+    if (result === null || result === undefined || typeof result === "object") return null;
+    return parseNumberText(String(result));
   }
-  const normalized = normalizeText(value).replace(/,/g, "");
+  if (isFormulaWithoutResult(value)) return null;
+  const normalized = normalizeText(value);
   if (!normalized) return null;
-  const parsed = Number(normalized);
-  return Number.isFinite(parsed) ? parsed : null;
+  return parseNumberText(normalized);
+}
+
+// Reads a line total. A blank or zero cell is not a budget line; anything else that cannot become
+// a whole amount of at least 1 is reported back so the user sees what was left out.
+function readLineAmount(value: unknown): { amount: number | null; problem: string | null } {
+  if (isFormulaWithoutResult(value)) {
+    return { amount: null, problem: "formula has no saved result (open and save the file in Excel, then import again)" };
+  }
+  const text = normalizeText(value);
+  if (value === null || value === undefined || !text) return { amount: null, problem: null };
+
+  const numeric = getNumericCellValue(value);
+  if (numeric === null) return { amount: null, problem: `"${text.slice(0, 40)}" is not a number` };
+  if (numeric === 0) return { amount: null, problem: null };
+  if (numeric < 0) return { amount: null, problem: "negative amount" };
+
+  const rounded = Math.round(numeric);
+  if (rounded < 1) return { amount: null, problem: "amount rounds to 0" };
+  if (rounded > MAX_AMOUNT) return { amount: null, problem: `amount is larger than ${MAX_AMOUNT.toLocaleString("en-US")}` };
+  return { amount: numeric, problem: null };
+}
+
+function finalizeTotalBudget(allocations: ParsedBudgetAllocation[]): number {
+  const total = allocations.reduce((sum, allocation) => sum + allocation.plannedAmount, 0);
+  if (total > MAX_AMOUNT) {
+    throw new ImportError(`The workbook total (${total.toLocaleString("en-US")}) is larger than the maximum project budget of ${MAX_AMOUNT.toLocaleString("en-US")}.`);
+  }
+  return total;
 }
 
 function getFormulaText(value: unknown): string | null {
@@ -186,30 +274,38 @@ function buildEvenQuarterSplit(totalCost: number) {
 
 function roundQuarterSplit(totalCost: number, quarterValues: QuarterValues) {
   const roundedTotal = Math.round(totalCost);
-  const roundedQuarters = [
-    Math.round(quarterValues.q1 ?? 0),
-    Math.round(quarterValues.q2 ?? 0),
-    Math.round(quarterValues.q3 ?? 0),
-    Math.round(quarterValues.q4 ?? 0),
+  const weights = [
+    Math.max(quarterValues.q1 ?? 0, 0),
+    Math.max(quarterValues.q2 ?? 0, 0),
+    Math.max(quarterValues.q3 ?? 0, 0),
+    Math.max(quarterValues.q4 ?? 0, 0),
   ];
-  const rawSum = roundedQuarters.reduce((sum, value) => sum + value, 0);
+  const weightSum = weights.reduce((sum, value) => sum + value, 0);
 
-  if (rawSum <= 0) {
+  if (weightSum <= 0) {
     return buildEvenQuarterSplit(totalCost);
   }
 
-  const scaled = roundedQuarters.map((value, index) => {
-    if (index === roundedQuarters.length - 1) return 0;
-    return Math.round((value / rawSum) * roundedTotal);
-  });
-  const assigned = scaled.reduce((sum, value) => sum + value, 0);
+  // Largest-remainder rounding keeps q1..q4 summing to exactly the total; the budget edit
+  // endpoint rejects allocations whose quarters exceed the planned amount.
+  const exact = weights.map((value) => (value / weightSum) * roundedTotal);
+  const quarters = exact.map(Math.floor);
+  let remainder = roundedTotal - quarters.reduce((sum, value) => sum + value, 0);
+  const byFraction = exact
+    .map((value, index) => ({ index, fraction: value - Math.floor(value) }))
+    .sort((a, b) => b.fraction - a.fraction || a.index - b.index);
+  for (const { index } of byFraction) {
+    if (remainder <= 0) break;
+    quarters[index] += 1;
+    remainder -= 1;
+  }
 
   return {
     plannedAmount: roundedTotal,
-    q1: scaled[0] ?? 0,
-    q2: scaled[1] ?? 0,
-    q3: scaled[2] ?? 0,
-    q4: Math.max(0, roundedTotal - assigned),
+    q1: quarters[0] ?? 0,
+    q2: quarters[1] ?? 0,
+    q3: quarters[2] ?? 0,
+    q4: quarters[3] ?? 0,
   };
 }
 
@@ -319,6 +415,7 @@ function parseAgraBudgetWorkbook(workbook: ExcelWorkbookLike, fallbackName: stri
   };
 
   const allocations: ParsedBudgetAllocation[] = [];
+  const skippedRows: SkippedImportRow[] = [];
 
   for (let rowNumber = 12; rowNumber <= sheet.rowCount; rowNumber += 1) {
     const row = sheet.getRow(rowNumber);
@@ -327,7 +424,8 @@ function parseAgraBudgetWorkbook(workbook: ExcelWorkbookLike, fallbackName: stri
     const description = normalizeText(row.getCell("E").value) || null;
     const unitCost = getNumericCellValue(row.getCell("F").value);
     const unitCount = getNumericCellValue(row.getCell("G").value);
-    const totalCost = getNumericCellValue(row.getCell("H").value);
+    const totalCostCell = row.getCell("H").value;
+    const totalCost = getNumericCellValue(totalCostCell);
     const formula = getFormulaText(row.getCell("H").value);
     const unitType = normalizeText(row.getCell("I").value) || null;
     const quarterValues: QuarterValues = {
@@ -356,10 +454,15 @@ function parseAgraBudgetWorkbook(workbook: ExcelWorkbookLike, fallbackName: stri
       context.currentActivityName = null;
     }
 
-    if (!name || totalCost === null || totalCost <= 0) continue;
+    if (!name) continue;
     if (formula && (formula.includes("SUM(") || /^H\d+/.test(formula) || formula.includes("+H"))) continue;
+    const lineAmount = readLineAmount(totalCostCell);
+    if (lineAmount.problem) {
+      skippedRows.push({ sheet: sheet.name, row: rowNumber, label: name, reason: lineAmount.problem });
+    }
+    if (lineAmount.amount === null) continue;
 
-    const roundedAllocation = roundQuarterSplit(totalCost, quarterValues);
+    const roundedAllocation = roundQuarterSplit(lineAmount.amount, quarterValues);
     const yearlyTotals = budgetYear
       ? [{
           year: Math.round(budgetYear),
@@ -388,7 +491,7 @@ function parseAgraBudgetWorkbook(workbook: ExcelWorkbookLike, fallbackName: stri
       year: budgetYear ? Math.round(budgetYear) : null,
       yearlyTotals,
       quarters: quarterValues,
-      rawTotalCost: totalCost,
+      rawTotalCost: lineAmount.amount,
     });
 
     allocations.push({
@@ -403,11 +506,11 @@ function parseAgraBudgetWorkbook(workbook: ExcelWorkbookLike, fallbackName: stri
   }
 
   if (allocations.length === 0) {
-    throw new Error("No importable budget lines were found in the workbook");
+    throw new ImportError("No importable budget lines were found in the workbook");
   }
 
   const roundedBudgetYear = budgetYear ? Math.round(budgetYear) : null;
-  const totalBudget = allocations.reduce((sum, allocation) => sum + allocation.plannedAmount, 0);
+  const totalBudget = finalizeTotalBudget(allocations);
   const description = roundedBudgetYear
     ? `Imported from AGRA budget breakdown workbook for ${roundedBudgetYear}.`
     : "Imported from AGRA budget breakdown workbook.";
@@ -436,6 +539,7 @@ function parseAgraBudgetWorkbook(workbook: ExcelWorkbookLike, fallbackName: stri
       procurementNotes: null,
     },
     allocations,
+    skippedRows,
   };
 }
 
@@ -489,6 +593,7 @@ function parsePpgBoostWorkbook(workbook: ExcelWorkbookLike, fallbackName: string
 
   const { year, byDescription } = buildPpgWorkingLookup(workingSheet);
   const allocations: ParsedBudgetAllocation[] = [];
+  const skippedRows: SkippedImportRow[] = [];
   let currentSectionCode: string | null = null;
   let currentSectionName: string | null = null;
 
@@ -498,7 +603,7 @@ function parsePpgBoostWorkbook(workbook: ExcelWorkbookLike, fallbackName: string
     const description = normalizeText(row.getCell(2).value);
     const procurementCategory = normalizeText(row.getCell(3).value) || null;
     const procurementMethod = normalizeText(row.getCell(4).value) || null;
-    const totalCost = getNumericCellValue(row.getCell(5).value);
+    const totalCostCell = row.getCell(5).value;
     const comment = normalizeText(row.getCell(6).value) || null;
     const formula = getFormulaText(row.getCell(5).value);
 
@@ -510,7 +615,14 @@ function parsePpgBoostWorkbook(workbook: ExcelWorkbookLike, fallbackName: string
       continue;
     }
 
-    if (formula || totalCost === null || totalCost <= 0 || !description) continue;
+    if (!description) continue;
+    if (formula && (formula.includes("SUM(") || formula.includes("SUBTOTAL("))) continue;
+    const lineAmount = readLineAmount(totalCostCell);
+    if (lineAmount.problem) {
+      skippedRows.push({ sheet: ethiopiaSheet.name, row: rowNumber, label: description, reason: lineAmount.problem });
+    }
+    if (lineAmount.amount === null) continue;
+    const totalCost = lineAmount.amount;
 
     const roundedAllocation = buildEvenQuarterSplit(totalCost);
     const lookup = byDescription.get(normalizeLookupKey(description));
@@ -562,10 +674,10 @@ function parsePpgBoostWorkbook(workbook: ExcelWorkbookLike, fallbackName: string
   }
 
   if (allocations.length === 0) {
-    throw new Error("No importable budget lines were found in the PPG BOOST workbook");
+    throw new ImportError("No importable budget lines were found in the PPG BOOST workbook");
   }
 
-  const totalBudget = allocations.reduce((sum, allocation) => sum + allocation.plannedAmount, 0);
+  const totalBudget = finalizeTotalBudget(allocations);
   const roundedYear = year ? Math.round(year) : null;
   const defaultDates = buildDefaultReportingDates(roundedYear);
 
@@ -594,6 +706,7 @@ function parsePpgBoostWorkbook(workbook: ExcelWorkbookLike, fallbackName: string
       procurementNotes: null,
     },
     allocations,
+    skippedRows,
   };
 }
 
@@ -631,6 +744,7 @@ function parseEifAnnexWorkbook(workbook: ExcelWorkbookLike, fallbackName: string
   const yearColumns = detectEifYearColumns(sheet);
   const budgetYear = yearColumns[0]?.year ?? (reportingStartDate ? reportingStartDate.getFullYear() : null);
   const allocations: ParsedBudgetAllocation[] = [];
+  const skippedRows: SkippedImportRow[] = [];
   let currentOutputTitle: string | null = null;
 
   for (let rowNumber = 7; rowNumber <= sheet.rowCount; rowNumber += 1) {
@@ -657,8 +771,17 @@ function parseEifAnnexWorkbook(workbook: ExcelWorkbookLike, fallbackName: string
 
     const yearlyTotals = yearColumns
       .map((entry) => {
-        const plannedAmount = getNumericCellValue(row.getCell(entry.totalCol).value);
-        if (!plannedAmount || plannedAmount <= 0) return null;
+        const lineAmount = readLineAmount(row.getCell(entry.totalCol).value);
+        if (lineAmount.problem) {
+          skippedRows.push({
+            sheet: sheet.name,
+            row: rowNumber,
+            label: `${activityCode} - ${activityDescription} (${entry.year})`,
+            reason: lineAmount.problem,
+          });
+        }
+        const plannedAmount = lineAmount.amount;
+        if (plannedAmount === null) return null;
 
         return {
           year: entry.year,
@@ -718,10 +841,10 @@ function parseEifAnnexWorkbook(workbook: ExcelWorkbookLike, fallbackName: string
   }
 
   if (allocations.length === 0) {
-    throw new Error("No importable budget lines were found in the EIF CPD Annex workbook");
+    throw new ImportError("No importable budget lines were found in the EIF CPD Annex workbook");
   }
 
-  const totalBudget = allocations.reduce((sum, allocation) => sum + allocation.plannedAmount, 0);
+  const totalBudget = finalizeTotalBudget(allocations);
 
   return {
     name: fallbackName,
@@ -748,15 +871,21 @@ function parseEifAnnexWorkbook(workbook: ExcelWorkbookLike, fallbackName: string
       procurementNotes: null,
     },
     allocations,
+    skippedRows,
   };
 }
 
 export async function parseProjectBudgetWorkbook(buffer: Buffer, fileName?: string): Promise<ParsedProjectImport> {
   const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.load(buffer);
+  try {
+    await workbook.xlsx.load(buffer);
+  } catch (error) {
+    console.error("Failed to read import workbook:", error);
+    throw new ImportError("The file could not be read as an .xlsx workbook");
+  }
 
   if (workbook.worksheets.length === 0) {
-    throw new Error("Workbook does not contain a usable worksheet");
+    throw new ImportError("Workbook does not contain a usable worksheet");
   }
 
   const fallbackName = cleanFileName(fileName);
@@ -770,5 +899,96 @@ export async function parseProjectBudgetWorkbook(buffer: Buffer, fileName?: stri
   const eif = parseEifAnnexWorkbook(workbook, fallbackName);
   if (eif) return eif;
 
-  throw new Error("Unsupported workbook format. Expected an AGRA, EIF CPD Annex, or PPG BOOST template.");
+  throw new ImportError("Unsupported workbook format. Expected an AGRA, EIF CPD Annex, or PPG BOOST template.");
+}
+
+function scaleNoteAmount(value: unknown, rate: number): unknown {
+  return typeof value === "number" && Number.isFinite(value) ? Math.round(value * rate) : value;
+}
+
+// Every amount in the portal is stored in birr, so a USD/EUR workbook is converted on import and the
+// source currency and rate are kept in the line notes for the audit trail.
+export function convertImportToEtb(parsed: ParsedProjectImport, rate: number): ParsedProjectImport {
+  const sourceCurrency = parsed.reportingDefaults.currency;
+  const allocations = parsed.allocations.map((allocation) => {
+    const quarters = roundQuarterSplit(allocation.plannedAmount * rate, {
+      q1: allocation.q1,
+      q2: allocation.q2,
+      q3: allocation.q3,
+      q4: allocation.q4,
+    });
+
+    let notes = allocation.notes;
+    if (notes) {
+      try {
+        const parsedNotes = JSON.parse(notes) as Record<string, unknown>;
+        for (const key of ["unitCost", "rawTotalCost"]) {
+          parsedNotes[key] = scaleNoteAmount(parsedNotes[key], rate);
+        }
+        if (Array.isArray(parsedNotes.yearlyTotals)) {
+          parsedNotes.yearlyTotals = parsedNotes.yearlyTotals.map((entry: Record<string, unknown>) => ({
+            ...entry,
+            plannedAmount: scaleNoteAmount(entry.plannedAmount, rate),
+            unitCost: scaleNoteAmount(entry.unitCost, rate),
+          }));
+        }
+        if (parsedNotes.quarters && typeof parsedNotes.quarters === "object") {
+          const sourceQuarters = parsedNotes.quarters as Record<string, unknown>;
+          parsedNotes.quarters = Object.fromEntries(
+            Object.entries(sourceQuarters).map(([key, value]) => [key, scaleNoteAmount(value, rate)])
+          );
+        }
+        parsedNotes.sourceCurrency = sourceCurrency;
+        parsedNotes.exchangeRateToEtb = rate;
+        notes = JSON.stringify(parsedNotes);
+      } catch {
+        notes = allocation.notes;
+      }
+    }
+
+    return {
+      ...allocation,
+      plannedAmount: quarters.plannedAmount,
+      q1: quarters.q1,
+      q2: quarters.q2,
+      q3: quarters.q3,
+      q4: quarters.q4,
+      notes,
+    };
+  });
+
+  return {
+    ...parsed,
+    // Each line is rounded after conversion, so the total must cover their sum or the budget cap trips.
+    totalBudget: Math.max(
+      Math.round(parsed.totalBudget * rate),
+      allocations.reduce((sum, allocation) => sum + allocation.plannedAmount, 0)
+    ),
+    reportingDefaults: { ...parsed.reportingDefaults, currency: "ETB" },
+    allocations,
+  };
+}
+
+export async function convertImportCurrency(parsed: ParsedProjectImport): Promise<ParsedProjectImport> {
+  const currency = parsed.reportingDefaults.currency;
+  if (currency === "ETB") {
+    return parsed;
+  }
+
+  const etbRate = await getEtbRate(currency);
+  if (!etbRate) {
+    throw new ImportError(
+      `This workbook is in ${currency} and no exchange rate is available. Ask an administrator to set EXCHANGE_RATE_${currency}_ETB, or convert the workbook to ETB.`
+    );
+  }
+
+  const converted = convertImportToEtb(parsed, etbRate.rate);
+  if (converted.totalBudget > MAX_AMOUNT || converted.allocations.some((allocation) => allocation.plannedAmount > MAX_AMOUNT)) {
+    throw new ImportError("The converted budget is too large to store. Split the workbook into smaller projects.");
+  }
+
+  return {
+    ...converted,
+    currencyConversion: { from: currency, rate: etbRate.rate, source: etbRate.source },
+  };
 }

@@ -398,6 +398,11 @@ export default function ProjectProfilePage() {
   const initialVisibleBudgetLines = 12;
 
   const [project, setProject] = useState<Project | null>(null);
+  const [currentUser, setCurrentUser] = useState<{ id: string; role: string } | null>(null);
+  const [formError, setFormError] = useState("");
+  const [signedDocumentUrls, setSignedDocumentUrls] = useState<Record<string, string>>({});
+  const [taskEditMode, setTaskEditMode] = useState<"full" | "progress">("full");
+  const [taskFormStatus, setTaskFormStatus] = useState("");
   const [loading, setLoading] = useState(true);
   const [users, setUsers] = useState<UserOption[]>([]);
   const [isAddMilestoneOpen, setIsAddMilestoneOpen] = useState(false);
@@ -474,13 +479,42 @@ export default function ProjectProfilePage() {
 
   const fetchUsers = useCallback(async () => {
     try {
-      const res = await fetch("/api/users");
+      const res = await fetch("/api/users?role=admin,project_manager");
+      if (!res.ok) {
+        setUsers([]);
+        return;
+      }
       const data = await res.json();
       if (data.users) setUsers(data.users);
     } catch (err) {
       console.error(t("site.error_fetching_users"), err);
     }
   }, [t]);
+
+  const fetchSignedDocumentUrls = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/projects/${projectId}/documents`);
+      if (!res.ok) return;
+      const data = await res.json();
+      const urls: Record<string, string> = {};
+      for (const doc of (data.documents ?? []) as { id: string; url: string }[]) {
+        urls[doc.id] = doc.url;
+      }
+      setSignedDocumentUrls(urls);
+    } catch (err) {
+      console.error(err);
+    }
+  }, [projectId]);
+
+  const fetchCurrentUser = useCallback(async () => {
+    try {
+      const res = await fetch("/api/auth/me", { cache: "no-store" });
+      const data = await res.json();
+      if (data.user) setCurrentUser({ id: data.user.id, role: data.user.role });
+    } catch (err) {
+      console.error(err);
+    }
+  }, []);
 
   const fetchDonors = useCallback(async () => {
     try {
@@ -531,7 +565,26 @@ export default function ProjectProfilePage() {
     fetchProject();
     fetchUsers();
     fetchDonors();
-  }, [fetchProject, fetchUsers, fetchDonors]);
+    fetchCurrentUser();
+    fetchSignedDocumentUrls();
+  }, [fetchProject, fetchUsers, fetchDonors, fetchCurrentUser, fetchSignedDocumentUrls]);
+
+  async function readApiError(res: Response, fallback: string) {
+    try {
+      const data = await res.json();
+      if (data && typeof data.error === "string" && data.error) return data.error as string;
+    } catch {}
+    return fallback;
+  }
+
+  function showActionError(titleKey: string, message: string) {
+    setPortalInviteFeedback({
+      open: true,
+      title: t(titleKey).replace(/:\s*$/, ""),
+      message,
+      variant: "error",
+    });
+  }
 
   function formatDate(date: string | null) {
     if (!date) return t("site.not_set");
@@ -604,7 +657,7 @@ export default function ProjectProfilePage() {
         body: JSON.stringify(payload),
       });
       if (!res.ok) {
-        throw new Error("Failed to save reporting settings");
+        throw new Error(await readApiError(res, t("site.reporting_settings")));
       }
       await fetchProject();
       setIsReportingSettingsOpen(false);
@@ -619,15 +672,20 @@ export default function ProjectProfilePage() {
 
   async function handleManagerChange(newManagerId: string) {
     if (!project || newManagerId === project.manager.id) return;
+    const newManager = users.find((user) => user.id === newManagerId);
+    const newManagerName = newManager ? `${newManager.firstName} ${newManager.lastName}` : newManagerId;
+    if (!confirm(`${t("site.project_manager")}: ${newManagerName}?`)) return;
     try {
       const res = await fetch(`/api/projects/${projectId}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ managerId: newManagerId }),
       });
-      if (res.ok) {
-        await fetchProject();
+      if (!res.ok) {
+        showActionError("site.failed_to_update_manager", await readApiError(res, t("site.failed_to_update_manager")));
+        return;
       }
+      await fetchProject();
     } catch (error) {
       console.error(t("site.failed_to_update_manager"), error);
     }
@@ -636,13 +694,18 @@ export default function ProjectProfilePage() {
   async function handleStatusChange(newStatus: string) {
     if (!project) return;
     try {
-      await fetch(`/api/projects/${projectId}`, {
+      const res = await fetch(`/api/projects/${projectId}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status: newStatus }),
       });
+      if (!res.ok) {
+        showActionError("site.status", await readApiError(res, t("site.status")));
+        return;
+      }
       setProject({ ...project, status: newStatus });
-    } finally {
+    } catch (error) {
+      console.error(error);
     }
   }
 
@@ -654,9 +717,11 @@ export default function ProjectProfilePage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status: newStatus }),
       });
-      if (res.ok) {
-        await fetchProject();
+      if (!res.ok) {
+        showActionError("site.failed_to_update_milestone", await readApiError(res, t("site.failed_to_update_milestone")));
+        return;
       }
+      await fetchProject();
     } catch (error) {
       console.error(t("site.failed_to_update_milestone"), error);
     }
@@ -672,7 +737,11 @@ export default function ProjectProfilePage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(newMilestone),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.milestone) {
+        setFormError(data.error || t("site.failed_to_add_milestone"));
+        return;
+      }
       if (data.milestone) {
         setProject({
           ...project,
@@ -691,9 +760,11 @@ export default function ProjectProfilePage() {
 
     try {
       const res = await fetch(`/api/milestones/${milestoneId}`, { method: "DELETE" });
-      if (res.ok) {
-        await fetchProject();
+      if (!res.ok) {
+        showActionError("site.failed_to_delete_milestone", await readApiError(res, t("site.failed_to_delete_milestone")));
+        return;
       }
+      await fetchProject();
     } catch (error) {
       console.error(t("site.failed_to_delete_milestone"), error);
     }
@@ -721,7 +792,11 @@ export default function ProjectProfilePage() {
           milestoneIds: newTask.milestoneIds,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.task) {
+        setFormError(data.error || t("site.failed_to_add_task"));
+        return;
+      }
       if (data.task) {
         setProject({
           ...project,
@@ -744,6 +819,7 @@ export default function ProjectProfilePage() {
   }
 
   function openBudgetLineEditor(line: BudgetAllocation) {
+    setFormError("");
     setEditingBudgetLine(line);
     setBudgetLineForm({
       activityName: line.activityName,
@@ -787,7 +863,11 @@ export default function ProjectProfilePage() {
           assignedTo: budgetLineForm.assignedTo || null,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.budgetAllocation) {
+        setFormError(data.error || t("site.failed_to_update_budget_allocation"));
+        return;
+      }
       if (data.budgetAllocation) {
         setProject({
           ...project,
@@ -810,7 +890,8 @@ export default function ProjectProfilePage() {
       });
 
       if (!res.ok) {
-        throw new Error("Failed to create tasks from budget lines");
+        showActionError("site.failed_to_add_task", await readApiError(res, t("site.failed_to_add_task")));
+        return;
       }
 
       await fetchProject();
@@ -821,7 +902,10 @@ export default function ProjectProfilePage() {
     }
   }
 
-  function openTaskEditor(task: Task) {
+  function openTaskEditor(task: Task, mode: "full" | "progress" = "full") {
+    setFormError("");
+    setTaskEditMode(mode);
+    setTaskFormStatus(task.status);
     setEditingTask(task);
     setTaskForm({
       title: task.title,
@@ -852,16 +936,19 @@ export default function ProjectProfilePage() {
   async function handleEditTask(e: React.FormEvent) {
     e.preventDefault();
     if (!project || !editingTask) return;
-    if (taskForm.milestoneIds.length === 0) {
+    const progressOnly = taskEditMode === "progress";
+    if (!progressOnly && taskForm.milestoneIds.length === 0) {
       setTaskFormMilestoneError(t("site.link_at_least_one_milestone"));
       return;
     }
 
-    try {
-      const res = await fetch(`/api/tasks/${editingTask.id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+    const statusIsManual = getLinkedMilestones(editingTask).length === 0;
+    const body = progressOnly
+      ? {
+          progress: taskForm.progress,
+          ...(statusIsManual && taskFormStatus !== editingTask.status ? { status: taskFormStatus } : {}),
+        }
+      : {
           title: taskForm.title,
           description: taskForm.description || null,
           priority: taskForm.priority,
@@ -869,9 +956,19 @@ export default function ProjectProfilePage() {
           dueDate: taskForm.dueDate || null,
           assignedTo: taskForm.assignedTo || null,
           milestoneIds: taskForm.milestoneIds,
-        }),
+        };
+
+    try {
+      const res = await fetch(`/api/tasks/${editingTask.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.task) {
+        setFormError(data.error || t("site.failed_to_update_task"));
+        return;
+      }
       if (data.task) {
         setProject({
           ...project,
@@ -887,7 +984,11 @@ export default function ProjectProfilePage() {
   async function handleDeleteTask(taskId: string) {
     if (!project || !confirm(t("site.are_you_sure_you_want_to_delete_this_task"))) return;
     try {
-      await fetch(`/api/tasks/${taskId}`, { method: "DELETE" });
+      const res = await fetch(`/api/tasks/${taskId}`, { method: "DELETE" });
+      if (!res.ok) {
+        showActionError("site.failed_to_delete_task", await readApiError(res, t("site.failed_to_delete_task")));
+        return;
+      }
       setProject({
         ...project,
         tasks: project.tasks.filter((t) => t.id !== taskId),
@@ -922,8 +1023,11 @@ export default function ProjectProfilePage() {
           method: "POST",
           body: formData,
         });
-        const data = await res.json();
-        if (data.document) {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showActionError("site.failed_to_upload_document", `${file.name}: ${data.error || t("site.failed_to_upload_document")}`);
+        }
+        if (res.ok && data.document) {
           setProject((prev) =>
             prev ? { ...prev, documents: [...prev.documents, data.document] } : prev
           );
@@ -936,6 +1040,8 @@ export default function ProjectProfilePage() {
         prev.map((u) => (u.name === file.name ? { ...u, progress: 100 } : u))
       );
     }
+
+    await fetchSignedDocumentUrls();
 
     setTimeout(() => {
       setUploadingFiles((prev) => prev.filter((u) => !files.some((f) => f.name === u.name)));
@@ -991,7 +1097,11 @@ export default function ProjectProfilePage() {
     if (!project || !confirm(t("site.are_you_sure_you_want_to_delete_this_document"))) return;
 
     try {
-      await fetch(`/api/documents/${documentId}`, { method: "DELETE" });
+      const res = await fetch(`/api/documents/${documentId}`, { method: "DELETE" });
+      if (!res.ok) {
+        showActionError("site.failed_to_delete_document", await readApiError(res, t("site.failed_to_delete_document")));
+        return;
+      }
       setProject({
         ...project,
         documents: project.documents.filter((d) => d.id !== documentId),
@@ -1005,7 +1115,11 @@ export default function ProjectProfilePage() {
     if (!confirm(t("site.are_you_sure_you_want_to_delete_this_project_this_action_cannot_be_undone"))) return;
 
     try {
-      await fetch(`/api/projects/${projectId}`, { method: "DELETE" });
+      const res = await fetch(`/api/projects/${projectId}`, { method: "DELETE" });
+      if (!res.ok) {
+        showActionError("site.failed_to_delete_project", await readApiError(res, t("site.failed_to_delete_project")));
+        return;
+      }
       router.push("/projects");
     } catch (error) {
       console.error(t("site.failed_to_delete_project"), error);
@@ -1020,7 +1134,11 @@ export default function ProjectProfilePage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ donorId: addingDonorId }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.projectDonor) {
+        setFormError(data.error || t("site.failed_to_add_donor"));
+        return;
+      }
       if (data.projectDonor) {
         setProject({
           ...project,
@@ -1037,11 +1155,15 @@ export default function ProjectProfilePage() {
   async function handleDonorStatusChange(donorId: string, newStatus: string) {
     if (!project) return;
     try {
-      await fetch(`/api/projects/${projectId}/donors`, {
+      const res = await fetch(`/api/projects/${projectId}/donors`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ donorId, status: newStatus }),
       });
+      if (!res.ok) {
+        showActionError("site.failed_to_update_donor_status", await readApiError(res, t("site.failed_to_update_donor_status")));
+        return;
+      }
       setProject({
         ...project,
         projectDonors: project.projectDonors.map((pd) =>
@@ -1056,9 +1178,13 @@ export default function ProjectProfilePage() {
   async function handleRemoveDonor(donorId: string) {
     if (!project || !confirm(t("site.remove_this_donor_from_the_project"))) return;
     try {
-      await fetch(`/api/projects/${projectId}/donors?donorId=${donorId}`, {
+      const res = await fetch(`/api/projects/${projectId}/donors?donorId=${donorId}`, {
         method: "DELETE",
       });
+      if (!res.ok) {
+        showActionError("site.failed_to_remove_donor", await readApiError(res, t("site.failed_to_remove_donor")));
+        return;
+      }
       setProject({
         ...project,
         projectDonors: project.projectDonors.filter((pd) => pd.donorId !== donorId),
@@ -1144,6 +1270,13 @@ export default function ProjectProfilePage() {
     },
     ...project.members.map((member) => member.user),
   ].filter((member, index, collection) => collection.findIndex((candidate) => candidate.id === member.id) === index);
+  const canManage = Boolean(
+    currentUser
+    && (currentUser.role === "admin" || (currentUser.role === "project_manager" && currentUser.id === project.manager.id))
+  );
+  const managerOptions = users.some((user) => user.id === project.manager.id)
+    ? users
+    : [{ ...project.manager, email: project.manager.email ?? "" }, ...users];
 
   return (
     <div className="p-6 lg:p-10">
@@ -1163,6 +1296,7 @@ export default function ProjectProfilePage() {
         >
           <ArrowLeft className="h-4 w-4 mr-2" /> {t("site.back_to_projects")}
         </Button>
+        {canManage && (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button
@@ -1192,6 +1326,7 @@ export default function ProjectProfilePage() {
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
+        )}
       </div>
 
       <div className="grid gap-8 lg:grid-cols-3">
@@ -1217,21 +1352,27 @@ export default function ProjectProfilePage() {
                 <p className="text-xs text-muted-foreground mb-1.5 flex items-center gap-1.5">
                   <User className="h-3 w-3" /> {t("site.project_manager")}
                 </p>
-                <Select
-                  value={project.manager.id}
-                  onValueChange={handleManagerChange}
-                >
-                  <SelectTrigger className="h-9 text-sm rounded-xl">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {users.map((user) => (
-                      <SelectItem key={user.id} value={user.id}>
-                        {user.firstName} {user.lastName}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                {canManage ? (
+                  <Select
+                    value={project.manager.id}
+                    onValueChange={handleManagerChange}
+                  >
+                    <SelectTrigger className="h-9 text-sm rounded-xl">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {managerOptions.map((user) => (
+                        <SelectItem key={user.id} value={user.id}>
+                          {user.firstName} {user.lastName}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                ) : (
+                  <p className="text-sm text-foreground">
+                    {project.manager.firstName} {project.manager.lastName}
+                  </p>
+                )}
               </div>
               <div>
                 <p className="text-xs text-muted-foreground mb-1.5">{t("site.donors")}</p>
@@ -1330,11 +1471,13 @@ export default function ProjectProfilePage() {
                       }
                     }}
                   >
-                    <DialogTrigger asChild>
-                      <Button type="button" className="rounded-xl">
-                        {t("site.reporting_settings")}
-                      </Button>
-                    </DialogTrigger>
+                    {canManage && (
+                      <DialogTrigger asChild>
+                        <Button type="button" className="rounded-xl">
+                          {t("site.reporting_settings")}
+                        </Button>
+                      </DialogTrigger>
+                    )}
                     <DialogContent>
                       <DialogHeader>
                         <DialogTitle className="font-serif">{t("site.reporting_settings")}</DialogTitle>
@@ -1482,7 +1625,7 @@ export default function ProjectProfilePage() {
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  {budgetLinesMissingTasks > 0 && (
+                  {canManage && budgetLinesMissingTasks > 0 && (
                     <Button
                       type="button"
                       variant="outline"
@@ -1625,16 +1768,18 @@ export default function ProjectProfilePage() {
                           <div className="shrink-0 rounded-full bg-muted/40 px-3 py-1.5 text-sm font-semibold text-foreground">
                             {formatBudget(line.plannedAmount)}
                           </div>
-                          <Button
-                            type="button"
-                            size="icon"
-                            variant="ghost"
-                            className="h-8 w-8 shrink-0 rounded-full"
-                            onClick={() => openBudgetLineEditor(line)}
-                            aria-label={t("site.edit")}
-                          >
-                            <Pencil className="h-4 w-4" />
-                          </Button>
+                          {canManage && (
+                            <Button
+                              type="button"
+                              size="icon"
+                              variant="ghost"
+                              className="h-8 w-8 shrink-0 rounded-full"
+                              onClick={() => openBudgetLineEditor(line)}
+                              aria-label={t("site.edit")}
+                            >
+                              <Pencil className="h-4 w-4" />
+                            </Button>
+                          )}
                         </div>
                       </div>
 
@@ -1732,6 +1877,9 @@ export default function ProjectProfilePage() {
                         </div>
                       ))}
                     </div>
+                    {formError ? (
+                      <p className="text-sm text-destructive">{formError}</p>
+                    ) : null}
                     <div className="flex gap-2 justify-end">
                       <Button type="button" variant="ghost" onClick={closeBudgetLineEditor}>
                         {t("site.cancel")}
@@ -1748,12 +1896,20 @@ export default function ProjectProfilePage() {
           <div className="bg-card rounded-2xl p-6 lg:p-8">
             <div className="flex items-center justify-between mb-6">
               <h2 className="font-serif text-xl text-foreground">{t("site.work_plan_milestones")}</h2>
-              <Dialog open={isAddMilestoneOpen} onOpenChange={setIsAddMilestoneOpen}>
-                <DialogTrigger asChild>
-                  <Button size="sm" className="rounded-xl">
-                    <Plus className="h-4 w-4 mr-1" /> {t("site.add")}
-                  </Button>
-                </DialogTrigger>
+              <Dialog
+                open={isAddMilestoneOpen}
+                onOpenChange={(open) => {
+                  setIsAddMilestoneOpen(open);
+                  setFormError("");
+                }}
+              >
+                {canManage && (
+                  <DialogTrigger asChild>
+                    <Button size="sm" className="rounded-xl">
+                      <Plus className="h-4 w-4 mr-1" /> {t("site.add")}
+                    </Button>
+                  </DialogTrigger>
+                )}
                 <DialogContent>
                   <DialogHeader>
                     <DialogTitle className="font-serif">{t("site.add_new_milestone")}</DialogTitle>
@@ -1788,6 +1944,9 @@ export default function ProjectProfilePage() {
                         className="rounded-xl"
                       />
                     </div>
+                    {formError ? (
+                      <p className="text-sm text-destructive">{formError}</p>
+                    ) : null}
                     <div className="flex gap-2 justify-end">
                       <Button type="button" variant="ghost" onClick={() => setIsAddMilestoneOpen(false)}>
                         {t("site.cancel")}
@@ -1829,6 +1988,7 @@ export default function ProjectProfilePage() {
                           </p>
                         )}
                       </div>
+                      {canManage && (
                       <DropdownMenu>
                         <DropdownMenuTrigger asChild>
                           <Button
@@ -1855,6 +2015,7 @@ export default function ProjectProfilePage() {
                           </DropdownMenuItem>
                         </DropdownMenuContent>
                       </DropdownMenu>
+                      )}
                     </div>
                   );
                 })}
@@ -1873,16 +2034,19 @@ export default function ProjectProfilePage() {
                 open={isAddTaskOpen}
                 onOpenChange={(open) => {
                   setIsAddTaskOpen(open);
+                  setFormError("");
                   if (!open) {
                     setNewTaskMilestoneError("");
                   }
                 }}
               >
-                <DialogTrigger asChild>
-                  <Button size="sm" className="rounded-xl">
-                    <Plus className="h-4 w-4 mr-1" /> {t("site.add")}
-                  </Button>
-                </DialogTrigger>
+                {canManage && (
+                  <DialogTrigger asChild>
+                    <Button size="sm" className="rounded-xl">
+                      <Plus className="h-4 w-4 mr-1" /> {t("site.add")}
+                    </Button>
+                  </DialogTrigger>
+                )}
                 <DialogContent>
                   <DialogHeader>
                     <DialogTitle className="font-serif">{t("site.add_new_task")}</DialogTitle>
@@ -1999,6 +2163,9 @@ export default function ProjectProfilePage() {
                         <p className="text-xs text-destructive">{newTaskMilestoneError}</p>
                       ) : null}
                     </div>
+                    {formError ? (
+                      <p className="text-sm text-destructive">{formError}</p>
+                    ) : null}
                     <div className="flex gap-2 justify-end">
                       <Button
                         type="button"
@@ -2085,6 +2252,7 @@ export default function ProjectProfilePage() {
                           )}
                         </div>
                       </div>
+                      {canManage ? (
                       <DropdownMenu>
                         <DropdownMenuTrigger asChild>
                           <Button
@@ -2105,6 +2273,17 @@ export default function ProjectProfilePage() {
                           </DropdownMenuItem>
                         </DropdownMenuContent>
                       </DropdownMenu>
+                      ) : currentUser && task.assignee?.id === currentUser.id ? (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 w-7 p-0 text-muted-foreground"
+                          onClick={() => openTaskEditor(task, "progress")}
+                          aria-label={t("site.progress")}
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </Button>
+                      ) : null}
                     </div>
                   );
                 })}
@@ -2117,6 +2296,58 @@ export default function ProjectProfilePage() {
                   <DialogTitle className="font-serif">{t("site.edit_task")}</DialogTitle>
                 </DialogHeader>
                 <form onSubmit={handleEditTask} className="space-y-4 mt-4">
+                  {taskEditMode === "progress" && editingTask ? (
+                    <>
+                      <p className="text-sm font-medium text-foreground">{editingTask.title}</p>
+                      <div className="space-y-2">
+                        <Label htmlFor="assignee-task-progress">{t("site.progress")} ({taskForm.progress}%)</Label>
+                        <div className="flex items-center gap-3">
+                          <input
+                            id="assignee-task-progress"
+                            type="range"
+                            min={0}
+                            max={100}
+                            step={5}
+                            value={taskForm.progress}
+                            onChange={(e) => setTaskForm({ ...taskForm, progress: Number(e.target.value) })}
+                            className="flex-1 h-2 accent-primary"
+                          />
+                          <span className="w-10 text-right text-sm font-medium text-foreground">{taskForm.progress}%</span>
+                        </div>
+                      </div>
+                      {getLinkedMilestones(editingTask).length === 0 ? (
+                        <div className="space-y-2">
+                          <Label>{t("site.status")}</Label>
+                          <Select value={taskFormStatus} onValueChange={setTaskFormStatus}>
+                            <SelectTrigger className="rounded-xl">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {Object.keys(taskStatusLabels).map((statusValue) => (
+                                <SelectItem key={statusValue} value={statusValue}>
+                                  {t(taskStatusLabels[statusValue])}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      ) : (
+                        <p className="text-xs text-muted-foreground">{t("site.task_status_is_driven_by_linked_milestones")}</p>
+                      )}
+                      {formError ? (
+                        <p className="text-sm text-destructive">{formError}</p>
+                      ) : null}
+                      <div className="flex gap-2 justify-end">
+                        <Button type="button" variant="ghost" onClick={closeTaskEditor}>
+                          {t("site.cancel")}
+                        </Button>
+                        <Button type="submit" className="rounded-xl">
+                          {t("site.save_changes")}
+                        </Button>
+                      </div>
+                    </>
+                  ) : (
+                  <>
                   <div className="space-y-2">
                     <Label htmlFor="edit-task-title">{t("site.title")}</Label>
                     <Input
@@ -2244,6 +2475,9 @@ export default function ProjectProfilePage() {
                       <p className="text-xs text-destructive">{taskFormMilestoneError}</p>
                     ) : null}
                   </div>
+                  {formError ? (
+                    <p className="text-sm text-destructive">{formError}</p>
+                  ) : null}
                   <div className="flex gap-2 justify-end">
                     <Button type="button" variant="ghost" onClick={closeTaskEditor}>
                       {t("site.cancel")}
@@ -2252,6 +2486,8 @@ export default function ProjectProfilePage() {
                       {t("site.save_changes")}
                     </Button>
                   </div>
+                  </>
+                  )}
                 </form>
               </DialogContent>
             </Dialog>
@@ -2264,9 +2500,11 @@ export default function ProjectProfilePage() {
           <div className="bg-card rounded-2xl p-6">
             <div className="flex items-center justify-between mb-5">
               <h2 className="font-serif text-lg text-foreground">{t("site.documents")}</h2>
-              <Button size="sm" variant="outline" onClick={() => fileInputRef.current?.click()} className="rounded-xl">
-                <Upload className="h-3.5 w-3.5 mr-1.5" /> {t("site.upload")}
-              </Button>
+              {canManage && (
+                <Button size="sm" variant="outline" onClick={() => fileInputRef.current?.click()} className="rounded-xl">
+                  <Upload className="h-3.5 w-3.5 mr-1.5" /> {t("site.upload")}
+                </Button>
+              )}
               <input
                 ref={fileInputRef}
                 type="file"
@@ -2276,6 +2514,7 @@ export default function ProjectProfilePage() {
               />
             </div>
 
+            {canManage && (
             <div className="mb-4 rounded-xl border border-border/70 bg-muted/20 p-4">
               <div className="space-y-3">
                 <div className="grid gap-2 sm:grid-cols-[1fr_auto] sm:items-end">
@@ -2314,6 +2553,7 @@ export default function ProjectProfilePage() {
                 )}
               </div>
             </div>
+            )}
 
             {uploadingFiles.length > 0 && (
               <div className="space-y-2 mb-4">
@@ -2350,9 +2590,9 @@ export default function ProjectProfilePage() {
                   <div key={doc.id} className="flex items-start gap-2.5 p-2.5 hover:bg-muted/40 rounded-xl group transition-colors">
                     <FileText className="h-4 w-4 mt-0.5 text-muted-foreground shrink-0" />
                     <div className="flex-1 min-w-0">
-                      {isValidExternalUrl(doc.url) ? (
+                      {signedDocumentUrls[doc.id] && isValidExternalUrl(signedDocumentUrls[doc.id]) ? (
                         <a
-                          href={doc.url}
+                          href={signedDocumentUrls[doc.id]}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="text-sm font-medium text-foreground truncate hover:text-primary block transition-colors"
@@ -2386,15 +2626,17 @@ export default function ProjectProfilePage() {
                         </div>
                       )}
                     </div>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity h-6 w-6 text-destructive focus-visible:ring-2 focus-visible:ring-destructive/40 focus-visible:ring-offset-2"
-                      onClick={() => handleDeleteDocument(doc.id)}
-                      aria-label={t("site.delete")}
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </Button>
+                    {canManage && (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity h-6 w-6 text-destructive focus-visible:ring-2 focus-visible:ring-destructive/40 focus-visible:ring-offset-2"
+                        onClick={() => handleDeleteDocument(doc.id)}
+                        aria-label={t("site.delete")}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </Button>
+                    )}
                   </div>
                 );})}
               </div>
@@ -2405,12 +2647,20 @@ export default function ProjectProfilePage() {
           <div className="bg-card rounded-2xl p-6">
             <div className="flex items-center justify-between mb-5">
               <h2 className="font-serif text-lg text-foreground">{t("site.donors")}</h2>
-              <Dialog open={isAddDonorOpen} onOpenChange={setIsAddDonorOpen}>
-                <DialogTrigger asChild>
-                  <Button size="sm" variant="outline" className="rounded-xl">
-                    <Plus className="h-3.5 w-3.5 mr-1.5" /> {t("site.add")}
-                  </Button>
-                </DialogTrigger>
+              <Dialog
+                open={isAddDonorOpen}
+                onOpenChange={(open) => {
+                  setIsAddDonorOpen(open);
+                  setFormError("");
+                }}
+              >
+                {canManage && (
+                  <DialogTrigger asChild>
+                    <Button size="sm" variant="outline" className="rounded-xl">
+                      <Plus className="h-3.5 w-3.5 mr-1.5" /> {t("site.add")}
+                    </Button>
+                  </DialogTrigger>
+                )}
                 <DialogContent>
                   <DialogHeader>
                     <DialogTitle className="font-serif">{t("site.add_donor_to_project")}</DialogTitle>
@@ -2442,6 +2692,9 @@ export default function ProjectProfilePage() {
                         </SelectContent>
                       </Select>
                     </div>
+                    {formError ? (
+                      <p className="text-sm text-destructive">{formError}</p>
+                    ) : null}
                     <div className="flex gap-2 justify-end">
                       <Button
                         type="button"
@@ -2494,6 +2747,7 @@ export default function ProjectProfilePage() {
                           {pd.donor.contactPerson && ` · ${pd.donor.contactPerson}`}
                         </p>
                       </div>
+                      {canManage && (
                       <DropdownMenu>
                         <DropdownMenuTrigger asChild>
                           <Button
@@ -2533,6 +2787,7 @@ export default function ProjectProfilePage() {
                           </DropdownMenuItem>
                         </DropdownMenuContent>
                       </DropdownMenu>
+                      )}
                     </div>
                   );
                 })}

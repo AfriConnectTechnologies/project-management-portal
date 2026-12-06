@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { db, taskDocuments } from "@/db";
+import { db, taskDocuments, tasks } from "@/db";
 import { eq } from "drizzle-orm";
 import { getSession } from "@/lib/auth";
-import { canAccessTask, ensureEditAccess } from "@/lib/rbac";
+import { canAccessTask, ensureProjectManageAccess } from "@/lib/rbac";
+import { checkUpload, isUuid, parseText } from "@/lib/validation";
 import { logAuditEvent } from "@/lib/audit";
 import { r2Client, R2_BUCKET, R2_PUBLIC_URL } from "@/lib/storage";
 import { parseDocumentLocationMetadata } from "@/lib/document-location";
@@ -20,8 +21,7 @@ export async function GET(
     }
 
     const { id } = await params;
-    const hasAccess = await canAccessTask(session.user, id);
-    if (!hasAccess) {
+    if (!isUuid(id) || !(await canAccessTask(session.user, id))) {
       return NextResponse.json({ error: "Task not found" }, { status: 404 });
     }
 
@@ -62,21 +62,24 @@ export async function POST(
 ) {
   try {
     const session = await getSession();
-    const accessError = ensureEditAccess(session?.user);
-    if (accessError) return accessError;
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
     const { id } = await params;
-    const hasAccess = await canAccessTask(session.user, id);
-    if (!hasAccess) {
+    const task = isUuid(id)
+      ? await db.query.tasks.findFirst({ where: eq(tasks.id, id), columns: { projectId: true } })
+      : undefined;
+    if (!task || !(await canAccessTask(session.user, id))) {
       return NextResponse.json({ error: "Task not found" }, { status: 404 });
     }
+    const accessError = await ensureProjectManageAccess(session.user, task.projectId);
+    if (accessError) return accessError;
 
     const formData = await request.formData();
-    const file = formData.get("file") as File | null;
-    const name = formData.get("name") as string | null;
+    const rawFile = formData.get("file");
+    const file = rawFile instanceof File ? rawFile : null;
+    const name = parseText(formData.get("name"), 255);
     const rawLocationMetadata = formData.get("locationMetadata");
     const locationMetadata = parseDocumentLocationMetadata(
       typeof rawLocationMetadata === "string" ? rawLocationMetadata : null
@@ -95,8 +98,15 @@ export async function POST(
       return NextResponse.json({ error: "Invalid location metadata" }, { status: 400 });
     }
 
-    const fileExtension = file.name.split(".").pop() || "bin";
-    const fileName = `${Date.now()}-${Math.random().toString(36).substring(7)}.${fileExtension}`;
+    const upload = checkUpload(file);
+    if (!upload.ok) {
+      return NextResponse.json({ error: upload.error }, { status: 400 });
+    }
+    if (name === undefined) {
+      return NextResponse.json({ error: "Document name must be 255 characters or fewer" }, { status: 400 });
+    }
+
+    const fileName = `${Date.now()}-${Math.random().toString(36).substring(7)}.${upload.extension}`;
     const key = `tasks/${id}/${fileName}`;
 
     const bytes = await file.arrayBuffer();
@@ -107,7 +117,7 @@ export async function POST(
         Bucket: R2_BUCKET,
         Key: key,
         Body: buffer,
-        ContentType: file.type || "application/octet-stream",
+        ContentType: upload.contentType,
       })
     );
 
@@ -117,8 +127,8 @@ export async function POST(
       .insert(taskDocuments)
       .values({
         taskId: id,
-        name: name || file.name,
-        type: file.type || "application/octet-stream",
+        name: name || file.name.slice(0, 255),
+        type: upload.contentType,
         url: fileUrl,
         size: file.size,
         metadata: locationMetadata ? { location: locationMetadata } : null,

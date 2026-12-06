@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
-import { db, budgetAllocations, tasks } from "@/db";
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { db, budgetAllocations, projects, tasks } from "@/db";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { getSession } from "@/lib/auth";
-import { canAccessProject, ensureEditAccess, getAccessibleProjectIds } from "@/lib/rbac";
+import { canAccessProject, ensureProjectManageAccess, getAccessibleProjectIds } from "@/lib/rbac";
 import { logAuditEvent } from "@/lib/audit";
 import { buildBudgetLineTaskDescription, buildBudgetLineTaskTitle } from "@/lib/budget-line-tasks";
-import { getActiveUserById } from "@/lib/users";
+import { isEligibleAssignee } from "@/lib/project-people";
+import { isUuid, parseAmount, parseText } from "@/lib/validation";
 
 export async function GET(request: NextRequest) {
   try {
@@ -19,8 +20,7 @@ export async function GET(request: NextRequest) {
     const accessibleProjectIds = await getAccessibleProjectIds(session.user);
 
     if (projectId) {
-      const hasAccess = await canAccessProject(session.user, projectId);
-      if (!hasAccess) {
+      if (!isUuid(projectId) || !(await canAccessProject(session.user, projectId))) {
         return NextResponse.json({ error: "Project not found" }, { status: 404 });
       }
     }
@@ -63,58 +63,41 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest) {
   try {
     const session = await getSession();
-    const accessError = ensureEditAccess(session?.user);
-    if (accessError) return accessError;
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const body = await request.json();
-    const { projectId, activityName, plannedAmount, q1Amount, q2Amount, q3Amount, q4Amount, assignedTo, notes } = body;
-    const normalizedAssignedTo = typeof assignedTo === "string" ? assignedTo.trim() || null : assignedTo ?? null;
+    const body = await request.json().catch(() => null);
+    const payload = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+    const { projectId, plannedAmount, q1Amount, q2Amount, q3Amount, q4Amount, assignedTo } = payload;
 
-    if (!projectId || !activityName || plannedAmount === undefined) {
-      return NextResponse.json(
-        { error: "projectId, activityName, and plannedAmount are required" },
-        { status: 400 }
-      );
+    if (typeof projectId !== "string" || !isUuid(projectId)) {
+      return NextResponse.json({ error: "A valid projectId is required" }, { status: 400 });
+    }
+    const accessError = await ensureProjectManageAccess(session.user, projectId);
+    if (accessError) return accessError;
+
+    const activityName = parseText(payload.activityName, 255);
+    if (!activityName) {
+      return NextResponse.json({ error: "Activity name is required (max 255 characters)" }, { status: 400 });
+    }
+    const notes = parseText(payload.notes, 20000);
+    if (notes === undefined) {
+      return NextResponse.json({ error: "Invalid notes" }, { status: 400 });
     }
 
-    if (assignedTo !== undefined && assignedTo !== null && typeof assignedTo !== "string") {
-      return NextResponse.json({ error: "assignedTo must be a valid user ID or null" }, { status: 400 });
+    const roundedPlannedAmount = parseAmount(plannedAmount);
+    if (roundedPlannedAmount === null) {
+      return NextResponse.json({ error: "Planned amount must be a whole amount between 1 and 2,000,000,000" }, { status: 400 });
     }
 
-    if (normalizedAssignedTo) {
-      const assignedUser = await getActiveUserById(normalizedAssignedTo);
-      if (!assignedUser) {
-        return NextResponse.json({ error: "assignedTo must reference an active user" }, { status: 400 });
-      }
+    const quarters = [q1Amount, q2Amount, q3Amount, q4Amount].map((value) =>
+      value === undefined || value === null || value === "" ? 0 : parseAmount(value, { allowZero: true })
+    );
+    if (quarters.some((value) => value === null)) {
+      return NextResponse.json({ error: "Quarter amounts must be zero or positive whole amounts" }, { status: 400 });
     }
-
-    const amount = Number(plannedAmount);
-    if (!Number.isFinite(amount) || amount <= 0) {
-      return NextResponse.json({ error: "plannedAmount must be a positive number" }, { status: 400 });
-    }
-
-    const hasAccess = await canAccessProject(session.user, projectId);
-    if (!hasAccess) {
-      return NextResponse.json({ error: "Project not found" }, { status: 404 });
-    }
-
-    const q1 = q1Amount === undefined ? 0 : Number(q1Amount);
-    const q2 = q2Amount === undefined ? 0 : Number(q2Amount);
-    const q3 = q3Amount === undefined ? 0 : Number(q3Amount);
-    const q4 = q4Amount === undefined ? 0 : Number(q4Amount);
-
-    if (![q1, q2, q3, q4].every((value) => Number.isFinite(value) && value >= 0)) {
-      return NextResponse.json({ error: "Quarter amounts must be zero or positive numbers" }, { status: 400 });
-    }
-
-    const roundedPlannedAmount = Math.round(amount);
-    const roundedQ1 = Math.round(q1);
-    const roundedQ2 = Math.round(q2);
-    const roundedQ3 = Math.round(q3);
-    const roundedQ4 = Math.round(q4);
+    const [roundedQ1, roundedQ2, roundedQ3, roundedQ4] = quarters as number[];
     const roundedQuarterSum = roundedQ1 + roundedQ2 + roundedQ3 + roundedQ4;
 
     if (roundedQuarterSum > roundedPlannedAmount) {
@@ -124,6 +107,37 @@ export async function POST(request: NextRequest) {
         },
         { status: 400 }
       );
+    }
+
+    if (assignedTo !== undefined && assignedTo !== null && typeof assignedTo !== "string") {
+      return NextResponse.json({ error: "assignedTo must be a valid user ID or null" }, { status: 400 });
+    }
+    const normalizedAssignedTo = typeof assignedTo === "string" ? assignedTo.trim() || null : null;
+    if (normalizedAssignedTo && !(await isEligibleAssignee(normalizedAssignedTo))) {
+      return NextResponse.json({ error: "Assignee must be an active staff user (not a donor)" }, { status: 400 });
+    }
+
+    const project = await db.query.projects.findFirst({
+      where: eq(projects.id, projectId),
+      columns: { totalBudget: true },
+    });
+    if (!project) {
+      return NextResponse.json({ error: "Project not found" }, { status: 404 });
+    }
+    const totalBudget = project.totalBudget ?? 0;
+    if (totalBudget > 0) {
+      const [{ allocated }] = await db
+        .select({ allocated: sql<string>`coalesce(sum(${budgetAllocations.plannedAmount}), 0)` })
+        .from(budgetAllocations)
+        .where(eq(budgetAllocations.projectId, projectId));
+      if (Number(allocated) + roundedPlannedAmount > totalBudget) {
+        return NextResponse.json(
+          {
+            error: `Budget lines would total ${(Number(allocated) + roundedPlannedAmount).toLocaleString("en-US")}, more than the project budget of ${totalBudget.toLocaleString("en-US")}.`,
+          },
+          { status: 400 }
+        );
+      }
     }
 
     const [newBudgetAllocation] = await db.transaction(async (tx) => {
@@ -138,33 +152,19 @@ export async function POST(request: NextRequest) {
           q3Amount: roundedQ3,
           q4Amount: roundedQ4,
           assignedTo: normalizedAssignedTo,
-          notes: notes || null,
+          notes,
           createdBy: session.userId,
         })
         .returning();
 
-      const taskValues = {
+      await tx.insert(tasks).values({
         projectId,
         budgetAllocationId: insertedBudgetAllocation.id,
         title: buildBudgetLineTaskTitle(insertedBudgetAllocation.activityName),
         description: buildBudgetLineTaskDescription(insertedBudgetAllocation.notes),
         assignedTo: insertedBudgetAllocation.assignedTo ?? null,
         createdBy: session.userId,
-      };
-
-      await tx
-        .insert(tasks)
-        .values(taskValues)
-        .onConflictDoUpdate({
-          target: tasks.budgetAllocationId,
-          set: {
-            projectId: taskValues.projectId,
-            title: taskValues.title,
-            description: taskValues.description,
-            assignedTo: taskValues.assignedTo,
-            updatedAt: new Date(),
-          },
-        });
+      });
 
       return [insertedBudgetAllocation] as const;
     });

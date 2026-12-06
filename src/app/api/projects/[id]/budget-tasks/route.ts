@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { db, budgetAllocations, tasks } from "@/db";
 import { eq } from "drizzle-orm";
 import { getSession } from "@/lib/auth";
-import { canAccessProject, ensureEditAccess } from "@/lib/rbac";
+import { ensureProjectManageAccess } from "@/lib/rbac";
+import { isUuid } from "@/lib/validation";
 import { buildBudgetLineTaskDescription, buildBudgetLineTaskTitle } from "@/lib/budget-line-tasks";
 
 export async function POST(
@@ -11,17 +12,16 @@ export async function POST(
 ) {
   try {
     const session = await getSession();
-    const accessError = ensureEditAccess(session?.user);
-    if (accessError) return accessError;
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
     const { id } = await params;
-    const hasAccess = await canAccessProject(session.user, id);
-    if (!hasAccess) {
+    if (!isUuid(id)) {
       return NextResponse.json({ error: "Project not found" }, { status: 404 });
     }
+    const accessError = await ensureProjectManageAccess(session.user, id);
+    if (accessError) return accessError;
 
     const projectBudgetLines = await db.query.budgetAllocations.findMany({
       where: eq(budgetAllocations.projectId, id),

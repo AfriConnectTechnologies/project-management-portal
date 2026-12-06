@@ -2,7 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { db, projectDonors, projects, donors } from "@/db";
 import { eq, and } from "drizzle-orm";
 import { getSession } from "@/lib/auth";
-import { ensureEditAccess } from "@/lib/rbac";
+import { canAccessProject, ensureProjectManageAccess } from "@/lib/rbac";
+import { isUuid, parseText } from "@/lib/validation";
+
+const DONOR_LINK_STATUSES: ReadonlySet<string> = new Set(["active", "pending", "completed", "withdrawn"]);
+type DonorLinkStatus = typeof projectDonors.$inferSelect.status;
 
 export async function GET(
   request: NextRequest,
@@ -15,6 +19,9 @@ export async function GET(
     }
 
     const { id } = await params;
+    if (!isUuid(id) || !(await canAccessProject(session.user, id))) {
+      return NextResponse.json({ error: "Project not found" }, { status: 404 });
+    }
 
     const project = await db.query.projects.findFirst({
       where: eq(projects.id, id),
@@ -47,24 +54,42 @@ export async function POST(
 ) {
   try {
     const session = await getSession();
-    const accessError = ensureEditAccess(session?.user);
-    if (accessError) return accessError;
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
     const { id } = await params;
-    const body = await request.json();
-    const { donorId, status, notes } = body;
+    if (!isUuid(id)) {
+      return NextResponse.json({ error: "Project not found" }, { status: 404 });
+    }
+    const accessError = await ensureProjectManageAccess(session.user, id);
+    if (accessError) return accessError;
+    const body = await request.json().catch(() => null);
+    const { donorId, status, notes } = (body ?? {}) as Record<string, unknown>;
 
-    if (!donorId) {
-      return NextResponse.json({ error: "Donor ID is required" }, { status: 400 });
+    if (!isUuid(donorId as string)) {
+      return NextResponse.json({ error: "A valid donor ID is required" }, { status: 400 });
+    }
+    if (status !== undefined && status !== null && status !== "" && (typeof status !== "string" || !DONOR_LINK_STATUSES.has(status))) {
+      return NextResponse.json({ error: "Invalid donor status" }, { status: 400 });
+    }
+    const parsedNotes = parseText(notes, 10000);
+    if (parsedNotes === undefined) {
+      return NextResponse.json({ error: "Invalid notes" }, { status: 400 });
+    }
+
+    const donor = await db.query.donors.findFirst({
+      where: eq(donors.id, donorId as string),
+      columns: { id: true },
+    });
+    if (!donor) {
+      return NextResponse.json({ error: "Donor not found" }, { status: 400 });
     }
 
     const existing = await db.query.projectDonors.findFirst({
       where: and(
         eq(projectDonors.projectId, id),
-        eq(projectDonors.donorId, donorId)
+        eq(projectDonors.donorId, donorId as string)
       ),
     });
 
@@ -76,9 +101,9 @@ export async function POST(
       .insert(projectDonors)
       .values({
         projectId: id,
-        donorId,
-        status: status || "active",
-        notes: notes || null,
+        donorId: donorId as string,
+        status: (status || "active") as DonorLinkStatus,
+        notes: parsedNotes,
       })
       .returning();
 
@@ -104,24 +129,27 @@ export async function PUT(
 ) {
   try {
     const session = await getSession();
-    const accessError = ensureEditAccess(session?.user);
-    if (accessError) return accessError;
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
     const { id } = await params;
-    const body = await request.json();
-    const { donorId, status, notes } = body;
+    if (!isUuid(id)) {
+      return NextResponse.json({ error: "Project not found" }, { status: 404 });
+    }
+    const accessError = await ensureProjectManageAccess(session.user, id);
+    if (accessError) return accessError;
+    const body = await request.json().catch(() => null);
+    const { donorId, status, notes } = (body ?? {}) as Record<string, unknown>;
 
-    if (!donorId) {
-      return NextResponse.json({ error: "Donor ID is required" }, { status: 400 });
+    if (!isUuid(donorId as string)) {
+      return NextResponse.json({ error: "Donor link not found" }, { status: 404 });
     }
 
     const existing = await db.query.projectDonors.findFirst({
       where: and(
         eq(projectDonors.projectId, id),
-        eq(projectDonors.donorId, donorId)
+        eq(projectDonors.donorId, donorId as string)
       ),
     });
 
@@ -129,9 +157,20 @@ export async function PUT(
       return NextResponse.json({ error: "Donor link not found" }, { status: 404 });
     }
 
-    const updateData: Record<string, unknown> = { updatedAt: new Date() };
-    if (status !== undefined) updateData.status = status;
-    if (notes !== undefined) updateData.notes = notes;
+    const updateData: Partial<typeof projectDonors.$inferInsert> = { updatedAt: new Date() };
+    if (status !== undefined) {
+      if (typeof status !== "string" || !DONOR_LINK_STATUSES.has(status)) {
+        return NextResponse.json({ error: "Invalid donor status" }, { status: 400 });
+      }
+      updateData.status = status as DonorLinkStatus;
+    }
+    if (notes !== undefined) {
+      const parsedNotes = parseText(notes, 10000);
+      if (parsedNotes === undefined) {
+        return NextResponse.json({ error: "Invalid notes" }, { status: 400 });
+      }
+      updateData.notes = parsedNotes;
+    }
 
     const [updated] = await db
       .update(projectDonors)
@@ -152,18 +191,21 @@ export async function DELETE(
 ) {
   try {
     const session = await getSession();
-    const accessError = ensureEditAccess(session?.user);
-    if (accessError) return accessError;
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
     const { id } = await params;
+    if (!isUuid(id)) {
+      return NextResponse.json({ error: "Project not found" }, { status: 404 });
+    }
+    const accessError = await ensureProjectManageAccess(session.user, id);
+    if (accessError) return accessError;
     const { searchParams } = new URL(request.url);
     const donorId = searchParams.get("donorId");
 
-    if (!donorId) {
-      return NextResponse.json({ error: "Donor ID is required" }, { status: 400 });
+    if (!isUuid(donorId)) {
+      return NextResponse.json({ error: "Donor link not found" }, { status: 404 });
     }
 
     const [deleted] = await db

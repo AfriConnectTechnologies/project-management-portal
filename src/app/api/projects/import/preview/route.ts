@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth";
 import { ensureEditAccess } from "@/lib/rbac";
-import { parseProjectBudgetWorkbook } from "@/lib/project-budget-import";
+import { ImportError, convertImportCurrency, parseProjectBudgetWorkbook } from "@/lib/project-budget-import";
+import { checkUpload } from "@/lib/validation";
 
 export async function POST(request: NextRequest) {
   try {
@@ -16,12 +17,13 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "An .xlsx file is required" }, { status: 400 });
     }
 
-    if (!file.name.toLowerCase().endsWith(".xlsx")) {
-      return NextResponse.json({ error: "Only .xlsx files are supported" }, { status: 400 });
+    const upload = checkUpload(file, ["xlsx"]);
+    if (!upload.ok) {
+      return NextResponse.json({ error: upload.error }, { status: 400 });
     }
 
     const buffer = Buffer.from(await file.arrayBuffer());
-    const parsed = await parseProjectBudgetWorkbook(buffer, file.name);
+    const parsed = await convertImportCurrency(await parseProjectBudgetWorkbook(buffer, file.name));
 
     return NextResponse.json({
       preview: {
@@ -37,14 +39,16 @@ export async function POST(request: NextRequest) {
           activityName: allocation.activityName,
           plannedAmount: allocation.plannedAmount,
         })),
+        currencyConversion: parsed.currencyConversion ?? null,
+        skippedRowCount: parsed.skippedRows.length,
+        skippedRows: parsed.skippedRows.slice(0, 50),
       },
     });
   } catch (error) {
+    if (error instanceof ImportError) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
+    }
     console.error("Error previewing project import:", error);
-    const message = error instanceof Error ? error.message : "Internal server error";
-    const status = message.includes("Unsupported workbook format") || message.includes("required") || message.includes("supported")
-      ? 400
-      : 500;
-    return NextResponse.json({ error: message }, { status });
+    return NextResponse.json({ error: "The workbook could not be previewed" }, { status: 500 });
   }
 }

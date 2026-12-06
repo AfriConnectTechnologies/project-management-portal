@@ -31,15 +31,16 @@ export function normalizeMilestoneIds(value: unknown): string[] | null {
 export function deriveTaskStatusFromMilestoneStatuses(
   milestoneStatuses: readonly string[],
 ): DerivedTaskStatus {
-  if (milestoneStatuses.length === 0) {
+  const activeStatuses = milestoneStatuses.filter((status) => status !== "cancelled");
+  if (activeStatuses.length === 0) {
     return "pending";
   }
 
-  if (milestoneStatuses.every((status) => status === "completed")) {
+  if (activeStatuses.every((status) => status === "completed")) {
     return "completed";
   }
 
-  if (milestoneStatuses.some((status) => status === "in_progress" || status === "completed")) {
+  if (activeStatuses.some((status) => status === "in_progress" || status === "completed")) {
     return "in_progress";
   }
 
@@ -63,14 +64,10 @@ export function buildDerivedTaskFields(
 
   const currentProgress = clampProgress(task.progress);
 
+  // Completion stores 100 and the earlier value is gone, so a reopened task keeps nearly all of it.
   return {
     status: derivedStatus,
-    progress:
-      currentProgress >= 100
-        ? derivedStatus === "pending"
-          ? 0
-          : 95
-        : currentProgress,
+    progress: currentProgress >= 100 ? 95 : currentProgress,
     completedAt: null,
   };
 }

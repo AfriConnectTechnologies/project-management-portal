@@ -1,13 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
-import { db, projects, projectMembers } from "@/db";
-import { eq, and } from "drizzle-orm";
+import { budgetAllocations, db, disbursementLogs, donors, expenditures, procurementRequests, projects, projectMembers } from "@/db";
+import { eq, and, sql } from "drizzle-orm";
 import { getSession } from "@/lib/auth";
-import { canAccessProject, ensureEditAccess } from "@/lib/rbac";
+import { canAccessProject, ensureProjectManageAccess } from "@/lib/rbac";
+import { isUuid, parseAmount, parseDateInput, parseText } from "@/lib/validation";
+import { isEligibleProjectManager } from "@/lib/project-people";
 import { logAuditEvent } from "@/lib/audit";
 import { hasReportingTables, isMissingReportingTableError } from "@/lib/reports/schema-availability";
 
 const PROJECT_STATUSES = new Set(["planning", "active", "on_hold", "completed", "cancelled"]);
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const PROJECT_TASK_WITH = {
   assignee: {
     columns: { id: true, firstName: true, lastName: true, email: true },
@@ -24,10 +25,6 @@ const PROJECT_TASK_WITH = {
   },
 };
 
-function isValidUuid(value: string): boolean {
-  return UUID_REGEX.test(value);
-}
-
 export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     const session = await getSession();
@@ -36,8 +33,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     }
 
     const { id } = await params;
-    const hasAccess = await canAccessProject(session.user, id);
-    if (!hasAccess) {
+    if (!isUuid(id) || !(await canAccessProject(session.user, id))) {
       return NextResponse.json({ error: "Project not found" }, { status: 404 });
     }
 
@@ -217,19 +213,21 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
 export async function PUT(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     const session = await getSession();
-    const accessError = ensureEditAccess(session?.user);
-    if (accessError) return accessError;
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
     const { id } = await params;
-    const hasAccess = await canAccessProject(session.user, id);
-    if (!hasAccess) {
+    if (!isUuid(id)) {
       return NextResponse.json({ error: "Project not found" }, { status: 404 });
     }
+    const accessError = await ensureProjectManageAccess(session.user, id);
+    if (accessError) return accessError;
 
-    const body = await request.json();
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
+    }
     const payload =
       body && typeof body === "object" && !Array.isArray(body)
         ? (body as Record<string, unknown>)
@@ -246,64 +244,88 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
       updatedAt: new Date(),
     };
 
-    if (typeof payload.name === "string") {
-      updateData.name = payload.name;
+    if (payload.name !== undefined) {
+      const name = parseText(payload.name, 255);
+      if (!name) {
+        return NextResponse.json({ error: "Project name is required (max 255 characters)" }, { status: 400 });
+      }
+      updateData.name = name;
     }
-    if (typeof payload.description === "string" || payload.description === null) {
-      updateData.description = payload.description;
+    if (payload.description !== undefined) {
+      const description = parseText(payload.description, 20000);
+      if (description === undefined) {
+        return NextResponse.json({ error: "Invalid description" }, { status: 400 });
+      }
+      updateData.description = description;
     }
-    if (typeof payload.status === "string") {
-      if (!PROJECT_STATUSES.has(payload.status)) {
+    if (payload.status !== undefined) {
+      if (typeof payload.status !== "string" || !PROJECT_STATUSES.has(payload.status)) {
         return NextResponse.json({ error: "Invalid project status" }, { status: 400 });
       }
       updateData.status = payload.status;
     }
-    if (typeof payload.donorId === "string" || payload.donorId === null) {
-      if (typeof payload.donorId === "string" && !isValidUuid(payload.donorId)) {
-        return NextResponse.json({ error: "Invalid donorId format" }, { status: 400 });
+    if (payload.donorId !== undefined) {
+      if (payload.donorId !== null && payload.donorId !== "") {
+        const donor = isUuid(payload.donorId as string)
+          ? await db.query.donors.findFirst({ where: eq(donors.id, payload.donorId as string), columns: { id: true } })
+          : undefined;
+        if (!donor) {
+          return NextResponse.json({ error: "Donor not found" }, { status: 400 });
+        }
+        updateData.donorId = donor.id;
+      } else {
+        updateData.donorId = null;
       }
-      updateData.donorId = payload.donorId;
     }
-    if (payload.managerId === null || typeof payload.managerId === "string") {
-      if (typeof payload.managerId === "string" && !isValidUuid(payload.managerId)) {
-        return NextResponse.json({ error: "Invalid managerId format" }, { status: 400 });
+    if (payload.managerId !== undefined && payload.managerId !== null) {
+      if (!(await isEligibleProjectManager(payload.managerId))) {
+        return NextResponse.json({ error: "Manager must be an active admin or project manager" }, { status: 400 });
       }
-      if (typeof payload.managerId === "string") {
-        updateData.managerId = payload.managerId;
+      updateData.managerId = payload.managerId;
+    }
+    if (payload.totalBudget !== undefined) {
+      const totalBudget = payload.totalBudget === null || payload.totalBudget === ""
+        ? 0
+        : parseAmount(payload.totalBudget, { allowZero: true });
+      if (totalBudget === null) {
+        return NextResponse.json({ error: "Total budget must be a whole amount between 0 and 2,000,000,000" }, { status: 400 });
       }
-    }
-    if (typeof payload.totalBudget === "number") {
-      updateData.totalBudget = payload.totalBudget;
-    }
-    if (typeof payload.spentBudget === "number") {
-      updateData.spentBudget = payload.spentBudget;
+      if (totalBudget > 0) {
+        const [allocated] = await db
+          .select({ total: sql<number>`coalesce(sum(${budgetAllocations.plannedAmount}), 0)::bigint` })
+          .from(budgetAllocations)
+          .where(eq(budgetAllocations.projectId, id));
+        const allocatedTotal = Number(allocated?.total ?? 0);
+        if (totalBudget < allocatedTotal) {
+          return NextResponse.json(
+            { error: `Total budget can't be lower than the ${allocatedTotal.toLocaleString("en-US")} already allocated to budget lines` },
+            { status: 400 }
+          );
+        }
+      }
+      updateData.totalBudget = totalBudget;
     }
     if (payload.startDate !== undefined) {
-      if (payload.startDate !== null && typeof payload.startDate !== "string") {
-        return NextResponse.json({ error: "Invalid startDate format" }, { status: 400 });
+      const startDate = parseDateInput(payload.startDate);
+      if (startDate === undefined) {
+        return NextResponse.json({ error: "Invalid start date" }, { status: 400 });
       }
-      if (typeof payload.startDate === "string" && payload.startDate && Number.isNaN(Date.parse(payload.startDate))) {
-        return NextResponse.json({ error: "Invalid startDate value" }, { status: 400 });
-      }
-      updateData.startDate =
-        typeof payload.startDate === "string" && payload.startDate
-          ? new Date(payload.startDate)
-          : null;
+      updateData.startDate = startDate;
     }
     if (payload.endDate !== undefined) {
-      if (payload.endDate !== null && typeof payload.endDate !== "string") {
-        return NextResponse.json({ error: "Invalid endDate format" }, { status: 400 });
+      const endDate = parseDateInput(payload.endDate);
+      if (endDate === undefined) {
+        return NextResponse.json({ error: "Invalid end date" }, { status: 400 });
       }
-      if (typeof payload.endDate === "string" && payload.endDate && Number.isNaN(Date.parse(payload.endDate))) {
-        return NextResponse.json({ error: "Invalid endDate value" }, { status: 400 });
-      }
-      updateData.endDate =
-        typeof payload.endDate === "string" && payload.endDate
-          ? new Date(payload.endDate)
-          : null;
+      updateData.endDate = endDate;
+    }
+    const effectiveStart = (updateData.startDate !== undefined ? updateData.startDate : existingProject.startDate) as Date | null;
+    const effectiveEnd = (updateData.endDate !== undefined ? updateData.endDate : existingProject.endDate) as Date | null;
+    if (effectiveStart && effectiveEnd && effectiveEnd.getTime() < effectiveStart.getTime()) {
+      return NextResponse.json({ error: "End date cannot be before the start date" }, { status: 400 });
     }
 
-    const managerId = typeof payload.managerId === "string" ? payload.managerId : null;
+    const managerId = typeof updateData.managerId === "string" ? updateData.managerId : null;
     const updatedProject = await db.transaction(async (tx) => {
       const [project] = await tx
         .update(projects)
@@ -357,16 +379,27 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
 export async function DELETE(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     const session = await getSession();
-    const accessError = ensureEditAccess(session?.user);
-    if (accessError) return accessError;
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
     const { id } = await params;
-    const hasAccess = await canAccessProject(session.user, id);
-    if (!hasAccess) {
+    if (!isUuid(id)) {
       return NextResponse.json({ error: "Project not found" }, { status: 404 });
+    }
+    const accessError = await ensureProjectManageAccess(session.user, id);
+    if (accessError) return accessError;
+
+    const [expenditure, disbursement, procurementRequest] = await Promise.all([
+      db.query.expenditures.findFirst({ where: eq(expenditures.projectId, id), columns: { id: true } }),
+      db.query.disbursementLogs.findFirst({ where: eq(disbursementLogs.projectId, id), columns: { id: true } }),
+      db.query.procurementRequests.findFirst({ where: eq(procurementRequests.projectId, id), columns: { id: true } }),
+    ]);
+    if (expenditure || disbursement || procurementRequest) {
+      return NextResponse.json(
+        { error: "This project has financial records; set its status to cancelled instead." },
+        { status: 409 }
+      );
     }
 
     const [deletedProject] = await db.delete(projects).where(eq(projects.id, id)).returning();
