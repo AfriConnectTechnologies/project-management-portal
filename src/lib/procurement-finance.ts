@@ -1,6 +1,7 @@
 import "server-only";
 
-import { and, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
+import { getFulfilmentRank } from "@/lib/procurement";
 import {
   budgetAllocations,
   db,
@@ -161,6 +162,17 @@ export async function getProcurementBudgetSnapshot(params: {
   };
 }
 
+export class ProcurementBudgetError extends Error {
+  status = 400;
+  body: Record<string, unknown>;
+
+  constructor(message: string, snapshot: ProcurementBudgetSnapshot | null, remainingAfterAmount: number | null) {
+    super(message);
+    this.body = { error: message, budgetSnapshot: snapshot, remainingAfterAmount };
+  }
+}
+
+// Checks the budget line (when set) and the whole project: either one running out blocks the amount.
 export async function ensureProcurementBudgetAvailable(params: {
   projectId: string;
   budgetAllocationId?: string | null;
@@ -169,8 +181,17 @@ export async function ensureProcurementBudgetAvailable(params: {
   executor?: ProcurementFinanceExecutor;
   lockBudgetScope?: boolean;
 }) {
-  const snapshot = await getProcurementBudgetSnapshot(params);
-  if (!snapshot) {
+  const { executor = db, lockBudgetScope = false, ...rest } = params;
+  if (lockBudgetScope) {
+    await lockProcurementBudgetScope(executor, rest);
+  }
+
+  const snapshots = [await getProcurementBudgetSnapshot({ ...rest, budgetAllocationId: null, executor })];
+  if (rest.budgetAllocationId) {
+    snapshots.push(await getProcurementBudgetSnapshot({ ...rest, executor }));
+  }
+
+  if (snapshots.some((snapshot) => snapshot === null)) {
     return {
       snapshot: null,
       isWithinBudget: false,
@@ -178,11 +199,18 @@ export async function ensureProcurementBudgetAvailable(params: {
     };
   }
 
-  const remainingAfterAmount = snapshot.availableAmount - Math.round(params.amount);
-  return {
+  const amount = Math.round(params.amount);
+  const checks = (snapshots as ProcurementBudgetSnapshot[]).map((snapshot) => ({
     snapshot,
-    isWithinBudget: remainingAfterAmount >= 0,
-    remainingAfterAmount,
+    remainingAfterAmount: snapshot.availableAmount - amount,
+  }));
+  const failing = checks.find((check) => check.remainingAfterAmount < 0);
+  const reported = failing ?? checks[checks.length - 1];
+
+  return {
+    snapshot: reported.snapshot,
+    isWithinBudget: !failing,
+    remainingAfterAmount: reported.remainingAfterAmount,
   };
 }
 
@@ -211,6 +239,7 @@ export async function syncProcurementRequestFinancials(
   const [purchaseOrder] = await executor
     .select({
       amount: purchaseOrders.amount,
+      status: purchaseOrders.status,
     })
     .from(purchaseOrders)
     .where(eq(purchaseOrders.procurementRequestId, procurementRequestId))
@@ -221,31 +250,48 @@ export async function syncProcurementRequestFinancials(
       amount: supplierInvoices.amount,
       status: supplierInvoices.status,
       paymentStatus: supplierInvoices.paymentStatus,
+      linkedExpenditureId: supplierInvoices.linkedExpenditureId,
     })
     .from(supplierInvoices)
     .where(eq(supplierInvoices.procurementRequestId, procurementRequestId));
-
-  const isCommitmentStage = ACTIVE_COMMITMENT_STATUSES.includes(procurementRequest.status as (typeof ACTIVE_COMMITMENT_STATUSES)[number]);
-  const committedAmount = isCommitmentStage
-    ? toRoundedNumber(
-        purchaseOrder?.amount
-        ?? procurementRequest.approvedAmount
-        ?? procurementRequest.estimatedAmount
-      )
-    : 0;
 
   const activeInvoices = invoiceRows.filter((invoice) => invoice.status !== "rejected");
   const invoicedAmount = activeInvoices.reduce((sum, invoice) => sum + toRoundedNumber(invoice.amount), 0);
   const paidAmount = activeInvoices
     .filter((invoice) => invoice.paymentStatus === "paid")
     .reduce((sum, invoice) => sum + toRoundedNumber(invoice.amount), 0);
+  // Posted invoices already sit in expenditures, so only the unposted rest of the PO stays committed.
+  const postedAmount = activeInvoices
+    .filter((invoice) => invoice.linkedExpenditureId !== null)
+    .reduce((sum, invoice) => sum + toRoundedNumber(invoice.amount), 0);
 
-  const nextStatus =
-    paidAmount > 0 && paidAmount >= Math.max(invoicedAmount, committedAmount)
-      ? "paid"
-      : invoicedAmount > 0
-        ? "invoiced"
-        : procurementRequest.status;
+  const isCommitmentStage = ACTIVE_COMMITMENT_STATUSES.includes(procurementRequest.status as (typeof ACTIVE_COMMITMENT_STATUSES)[number]);
+  const currentRank = getFulfilmentRank(procurementRequest.status);
+  const activePurchaseOrder = purchaseOrder && purchaseOrder.status !== "cancelled" ? purchaseOrder : null;
+  let committedAmount = 0;
+  if (isCommitmentStage && currentRank >= 0 && purchaseOrder) {
+    committedAmount = activePurchaseOrder
+      ? Math.max(0, toRoundedNumber(activePurchaseOrder.amount) - postedAmount)
+      : 0;
+  } else if (isCommitmentStage) {
+    committedAmount = Math.max(
+      0,
+      toRoundedNumber(procurementRequest.approvedAmount ?? procurementRequest.estimatedAmount) - postedAmount
+    );
+  }
+
+  const isFullyPaid =
+    paidAmount > 0
+    && paidAmount >= invoicedAmount
+    && (!activePurchaseOrder || paidAmount >= toRoundedNumber(activePurchaseOrder.amount));
+  let nextStatus = procurementRequest.status;
+  if (currentRank >= 0) {
+    if (isFullyPaid) {
+      nextStatus = "paid";
+    } else if (invoicedAmount > 0 && currentRank < getFulfilmentRank("invoiced")) {
+      nextStatus = "invoiced";
+    }
+  }
 
   const [updatedRequest] = await executor
     .update(procurementRequests)
@@ -310,6 +356,40 @@ export async function postSupplierInvoiceToFinancials(params: {
     let disbursementId = invoice.linkedDisbursementId;
 
     if (!expenditureId) {
+      const invoiceAmount = Math.round(invoice.amount);
+      const [purchaseOrder] = await tx
+        .select({ amount: purchaseOrders.amount, status: purchaseOrders.status })
+        .from(purchaseOrders)
+        .where(eq(purchaseOrders.procurementRequestId, invoice.procurementRequestId))
+        .limit(1);
+      const [postedRow] = await tx
+        .select({ total: sql<number>`coalesce(sum(${supplierInvoices.amount}), 0)` })
+        .from(supplierInvoices)
+        .where(and(
+          eq(supplierInvoices.procurementRequestId, invoice.procurementRequestId),
+          isNotNull(supplierInvoices.linkedExpenditureId),
+          ne(supplierInvoices.status, "rejected")
+        ));
+      const remainingCommitment = purchaseOrder && purchaseOrder.status !== "cancelled"
+        ? Math.max(0, toRoundedNumber(purchaseOrder.amount) - toRoundedNumber(postedRow?.total) - invoiceAmount)
+        : 0;
+
+      const budgetCheck = await ensureProcurementBudgetAvailable({
+        projectId: invoice.projectId,
+        budgetAllocationId: invoice.budgetAllocationId,
+        amount: invoiceAmount + remainingCommitment,
+        excludeRequestId: invoice.procurementRequestId,
+        executor: tx,
+        lockBudgetScope: true,
+      });
+      if (!budgetCheck.isWithinBudget) {
+        throw new ProcurementBudgetError(
+          "Posting this invoice would exceed the available budget",
+          budgetCheck.snapshot,
+          budgetCheck.remainingAfterAmount
+        );
+      }
+
       const [newExpenditure] = await tx
         .insert(expenditures)
         .values({

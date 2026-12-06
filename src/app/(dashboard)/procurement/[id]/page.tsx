@@ -43,15 +43,8 @@ import {
 
 const EDIT_ROLES = new Set(["admin", "project_manager"]);
 const FINAL_STATUSES = new Set(["paid", "cancelled", "rejected"]);
-const QUOTATION_LOCKED_STATUSES = new Set([
-  "po_issued",
-  "partially_received",
-  "received",
-  "invoiced",
-  "paid",
-  "cancelled",
-  "rejected",
-]);
+const QUOTATION_STATUSES = new Set(["approved", "rfq_open", "quotes_received"]);
+const CANCELLABLE_STATUSES = new Set(["draft", "submitted", "approved", "rfq_open", "quotes_received"]);
 
 type VendorOption = {
   id: string;
@@ -289,6 +282,8 @@ export default function ProcurementDetailPage() {
   const [vendors, setVendors] = useState<VendorOption[]>([]);
   const [loading, setLoading] = useState(true);
   const [currentUserRole, setCurrentUserRole] = useState<string | null>(null);
+  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [workingAction, setWorkingAction] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [documentType, setDocumentType] = useState("other");
@@ -341,14 +336,33 @@ export default function ProcurementDetailPage() {
 
   const procurementRequest = detail?.procurementRequest ?? null;
   const canEdit = currentUserRole !== null && EDIT_ROLES.has(currentUserRole);
-  const canManageQuotations = canEdit && procurementRequest !== null && !QUOTATION_LOCKED_STATUSES.has(procurementRequest.status);
+  const canManageQuotations =
+    canEdit
+    && procurementRequest !== null
+    && procurementRequest.approvalStatus === "approved"
+    && QUOTATION_STATUSES.has(procurementRequest.status);
   const canManagePurchaseOrder =
     canEdit
     && procurementRequest !== null
+    && procurementRequest.approvalStatus === "approved"
     && ["approved", "rfq_open", "quotes_received", "po_issued", "partially_received", "received", "invoiced"].includes(procurementRequest.status);
-  const canManageInvoices = canEdit && procurementRequest !== null && procurementRequest.purchaseOrder !== null && !FINAL_STATUSES.has(procurementRequest.status);
+  const canManageInvoices =
+    canEdit
+    && procurementRequest !== null
+    && procurementRequest.purchaseOrder !== null
+    && !FINAL_STATUSES.has(procurementRequest.status);
+  const canCancelPurchaseOrder =
+    canEdit
+    && procurementRequest !== null
+    && procurementRequest.status === "po_issued"
+    && procurementRequest.purchaseOrder?.status === "issued"
+    && procurementRequest.receipts.length === 0
+    && procurementRequest.invoices.length === 0;
+  const canRecordInvoice = canManageInvoices && procurementRequest?.purchaseOrder?.status !== "cancelled";
   const canApprove =
     procurementRequest?.approvalStatus === "pending"
+    && currentUserId !== null
+    && procurementRequest.requesterId !== currentUserId
     && (
       currentUserRole === "admin"
       || (currentUserRole === "project_manager" && detail?.approvalRule.requiredRole === "project_manager")
@@ -377,6 +391,7 @@ export default function ProcurementDetailPage() {
 
         setDetail(detailData);
         setCurrentUserRole(authData.user?.role ?? null);
+        setCurrentUserId(authData.user?.id ?? null);
         setVendors((vendorsData.vendors || []).filter((vendor: VendorOption) => vendor.isActive !== false));
       } catch (error) {
         console.error("Failed to load procurement detail page:", error);
@@ -406,10 +421,17 @@ export default function ProcurementDetailPage() {
       amount: String(procurementRequest.approvedAmount ?? procurementRequest.estimatedAmount),
     }));
 
+    const selectedQuotation = procurementRequest.quotations.find((quotation) => quotation.isSelected);
+    const purchaseOrderAmount = procurementRequest.purchaseOrder?.amount ?? 0;
+    const receivedSoFar = procurementRequest.receipts
+      .filter((receipt) => receipt.status !== "rejected")
+      .reduce((sum, receipt) => sum + receipt.receivedAmount, 0);
+
     setPurchaseOrderForm({
-      vendorId: procurementRequest.selectedVendorId || procurementRequest.purchaseOrder?.vendorId || "",
+      vendorId: selectedQuotation?.vendorId || procurementRequest.purchaseOrder?.vendorId || procurementRequest.selectedVendorId || "",
       amount: String(
         procurementRequest.purchaseOrder?.amount
+        ?? selectedQuotation?.amount
         ?? procurementRequest.approvedAmount
         ?? procurementRequest.estimatedAmount
       ),
@@ -420,17 +442,13 @@ export default function ProcurementDetailPage() {
 
     setReceiptForm((current) => ({
       ...current,
-      receivedAmount: String(procurementRequest.purchaseOrder?.amount ?? procurementRequest.approvedAmount ?? procurementRequest.estimatedAmount),
+      receivedAmount: String(Math.max(0, purchaseOrderAmount - receivedSoFar)),
     }));
 
     setInvoiceForm((current) => ({
       ...current,
-      vendorId: procurementRequest.selectedVendorId || procurementRequest.purchaseOrder?.vendorId || current.vendorId,
-      amount: String(
-        procurementRequest.purchaseOrder?.amount
-        ?? procurementRequest.approvedAmount
-        ?? procurementRequest.estimatedAmount
-      ),
+      vendorId: procurementRequest.purchaseOrder?.vendorId || procurementRequest.selectedVendorId || current.vendorId,
+      amount: String(Math.max(0, purchaseOrderAmount - procurementRequest.invoicedAmount)),
     }));
   }, [procurementRequest]);
 
@@ -446,10 +464,16 @@ export default function ProcurementDetailPage() {
 
   async function runAction(action: string, fn: () => Promise<void>) {
     try {
+      setActionError(null);
       setWorkingAction(action);
       await fn();
     } catch (error) {
       console.error(`Failed to ${action}:`, error);
+      setActionError(
+        error instanceof Error && error.message
+          ? error.message
+          : t("site.an_error_occurred", { defaultValue: "An error occurred" })
+      );
     } finally {
       setWorkingAction(null);
     }
@@ -468,6 +492,26 @@ export default function ProcurementDetailPage() {
       }
       setDetail(data);
     });
+  }
+
+  async function handleOpenRfq() {
+    await runAction("rfq_open", async () => {
+      const res = await fetch(`/api/procurement/${requestId}/quotations`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ openRfq: true }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to open the quotation stage");
+      }
+      setDetail(data);
+    });
+  }
+
+  function openDialog(setOpen: (open: boolean) => void) {
+    setActionError(null);
+    setOpen(true);
   }
 
   async function handleApproveSubmit() {
@@ -551,6 +595,30 @@ export default function ProcurementDetailPage() {
     });
   }
 
+  async function handleCancelPurchaseOrder() {
+    const purchaseOrder = procurementRequest?.purchaseOrder;
+    if (!purchaseOrder) return;
+    if (!confirm(t("site.confirm_cancel_purchase_order", { defaultValue: "Cancel this purchase order? The request goes back to vendor selection." }))) {
+      return;
+    }
+    await runAction("cancel-purchase-order", async () => {
+      const res = await fetch(`/api/procurement/${requestId}/purchase-order`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          status: "cancelled",
+          notes: purchaseOrder.notes,
+          expectedDeliveryDate: purchaseOrder.expectedDeliveryDate?.split("T")[0] || "",
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to cancel purchase order");
+      }
+      setDetail(data);
+    });
+  }
+
   async function handleRecordReceipt() {
     await runAction("record-receipt", async () => {
       const res = await fetch(`/api/procurement/${requestId}/receipts`, {
@@ -622,6 +690,7 @@ export default function ProcurementDetailPage() {
     if (!file) return;
 
     try {
+      setActionError(null);
       setUploading(true);
       const formData = new FormData();
       formData.append("file", file);
@@ -639,6 +708,11 @@ export default function ProcurementDetailPage() {
       await refreshDetail();
     } catch (error) {
       console.error("Failed to upload procurement document:", error);
+      setActionError(
+        error instanceof Error && error.message
+          ? error.message
+          : t("site.an_error_occurred", { defaultValue: "An error occurred" })
+      );
     } finally {
       setUploading(false);
       event.target.value = "";
@@ -737,7 +811,7 @@ export default function ProcurementDetailPage() {
                     approvedAmount: String(procurementRequest.approvedAmount ?? procurementRequest.estimatedAmount),
                     comments: "",
                   });
-                  setApprovalDialogOpen(true);
+                  openDialog(setApprovalDialogOpen);
                 }}
               >
                 {t("site.approve", { defaultValue: "Approve" })}
@@ -752,19 +826,19 @@ export default function ProcurementDetailPage() {
                     approvedAmount: String(procurementRequest.approvedAmount ?? procurementRequest.estimatedAmount),
                     comments: "",
                   });
-                  setApprovalDialogOpen(true);
+                  openDialog(setApprovalDialogOpen);
                 }}
               >
                 {t("site.reject", { defaultValue: "Reject" })}
               </Button>
             </>
           )}
-          {canEdit && procurementRequest.status === "approved" && (
-            <Button variant="outline" className="rounded-xl" disabled={workingAction !== null} onClick={() => void handleStatusChange("rfq_open")}>
+          {canEdit && procurementRequest.status === "approved" && procurementRequest.approvalStatus === "approved" && (
+            <Button variant="outline" className="rounded-xl" disabled={workingAction !== null} onClick={() => void handleOpenRfq()}>
               {t("site.open_rfq", { defaultValue: "Open RFQ" })}
             </Button>
           )}
-          {canEdit && !FINAL_STATUSES.has(procurementRequest.status) && (
+          {canEdit && CANCELLABLE_STATUSES.has(procurementRequest.status) && (
             <Button variant="outline" className="rounded-xl" disabled={workingAction !== null} onClick={() => void handleStatusChange("cancelled")}>
               {t("site.cancel_request", { defaultValue: "Cancel Request" })}
             </Button>
@@ -777,6 +851,12 @@ export default function ProcurementDetailPage() {
           )}
         </div>
       </div>
+
+      {actionError && (
+        <div role="alert" className="mb-6 rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive">
+          {actionError}
+        </div>
+      )}
 
       <header className="mb-10">
         <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
@@ -1102,7 +1182,7 @@ export default function ProcurementDetailPage() {
                   </CardDescription>
                 </div>
                 {canManageQuotations && (
-                  <Button className="rounded-xl" onClick={() => setQuotationDialogOpen(true)}>
+                  <Button className="rounded-xl" onClick={() => openDialog(setQuotationDialogOpen)}>
                     <Plus className="mr-2 h-4 w-4" />
                     {t("site.add_quotation", { defaultValue: "Add Quotation" })}
                   </Button>
@@ -1159,7 +1239,7 @@ export default function ProcurementDetailPage() {
                   </CardDescription>
                 </div>
                 {canManagePurchaseOrder && (
-                  <Button className="rounded-xl" onClick={() => setPurchaseOrderDialogOpen(true)}>
+                  <Button className="rounded-xl" onClick={() => openDialog(setPurchaseOrderDialogOpen)}>
                     <ShoppingCart className="mr-2 h-4 w-4" />
                     {procurementRequest.purchaseOrder
                       ? t("site.update_purchase_order", { defaultValue: "Update Purchase Order" })
@@ -1194,6 +1274,20 @@ export default function ProcurementDetailPage() {
                         <Badge className={`mt-2 ${statusConfig[procurementRequest.purchaseOrder.status] || statusConfig.po_issued}`}>
                           {formatLabel(procurementRequest.purchaseOrder.status)}
                         </Badge>
+                        {canCancelPurchaseOrder && (
+                          <div className="mt-3">
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="rounded-xl"
+                              disabled={workingAction !== null}
+                              onClick={() => void handleCancelPurchaseOrder()}
+                            >
+                              {workingAction === "cancel-purchase-order" ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+                              {t("site.cancel_purchase_order", { defaultValue: "Cancel Purchase Order" })}
+                            </Button>
+                          </div>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -1214,8 +1308,8 @@ export default function ProcurementDetailPage() {
                   })}
                 </CardDescription>
               </div>
-              {canEdit && procurementRequest.purchaseOrder && !FINAL_STATUSES.has(procurementRequest.status) && (
-                <Button className="rounded-xl" onClick={() => setReceiptDialogOpen(true)}>
+              {canEdit && procurementRequest.purchaseOrder && procurementRequest.purchaseOrder.status !== "cancelled" && !FINAL_STATUSES.has(procurementRequest.status) && (
+                <Button className="rounded-xl" onClick={() => openDialog(setReceiptDialogOpen)}>
                   <Calendar className="mr-2 h-4 w-4" />
                   {t("site.record_receipt", { defaultValue: "Record Receipt" })}
                 </Button>
@@ -1264,8 +1358,8 @@ export default function ProcurementDetailPage() {
                   })}
                 </CardDescription>
               </div>
-              {canManageInvoices && (
-                <Button className="rounded-xl" onClick={() => setInvoiceDialogOpen(true)}>
+              {canRecordInvoice && (
+                <Button className="rounded-xl" onClick={() => openDialog(setInvoiceDialogOpen)}>
                   <DollarSign className="mr-2 h-4 w-4" />
                   {t("site.add_invoice", { defaultValue: "Add Invoice" })}
                 </Button>
@@ -1426,6 +1520,9 @@ export default function ProcurementDetailPage() {
             </div>
           </div>
 
+          {actionError && (
+            <p role="alert" className="text-sm text-destructive">{actionError}</p>
+          )}
           <DialogFooter>
             <Button variant="outline" onClick={() => setApprovalDialogOpen(false)}>
               {t("site.cancel", { defaultValue: "Cancel" })}
@@ -1517,6 +1614,9 @@ export default function ProcurementDetailPage() {
             </label>
           </div>
 
+          {actionError && (
+            <p role="alert" className="text-sm text-destructive">{actionError}</p>
+          )}
           <DialogFooter>
             <Button variant="outline" onClick={() => setQuotationDialogOpen(false)}>
               {t("site.cancel", { defaultValue: "Cancel" })}
@@ -1595,6 +1695,9 @@ export default function ProcurementDetailPage() {
             </div>
           </div>
 
+          {actionError && (
+            <p role="alert" className="text-sm text-destructive">{actionError}</p>
+          )}
           <DialogFooter>
             <Button variant="outline" onClick={() => setPurchaseOrderDialogOpen(false)}>
               {t("site.cancel", { defaultValue: "Cancel" })}
@@ -1665,6 +1768,9 @@ export default function ProcurementDetailPage() {
             </div>
           </div>
 
+          {actionError && (
+            <p role="alert" className="text-sm text-destructive">{actionError}</p>
+          )}
           <DialogFooter>
             <Button variant="outline" onClick={() => setReceiptDialogOpen(false)}>
               {t("site.cancel", { defaultValue: "Cancel" })}
@@ -1804,6 +1910,9 @@ export default function ProcurementDetailPage() {
             </div>
           </div>
 
+          {actionError && (
+            <p role="alert" className="text-sm text-destructive">{actionError}</p>
+          )}
           <DialogFooter>
             <Button variant="outline" onClick={() => setInvoiceDialogOpen(false)}>
               {t("site.cancel", { defaultValue: "Cancel" })}

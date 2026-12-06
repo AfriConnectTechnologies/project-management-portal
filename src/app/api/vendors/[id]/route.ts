@@ -1,11 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
-import { eq } from "drizzle-orm";
-import { db, vendors } from "@/db";
-import { getSession } from "@/lib/auth";
-import { ensureEditAccess } from "@/lib/rbac";
+import { count, eq } from "drizzle-orm";
+import { db, procurementRequests, purchaseOrders, supplierInvoices, vendorQuotations, vendors } from "@/db";
+import { getSession, type SessionUser } from "@/lib/auth";
+import { ensureEditAccess, getAccessibleProcurementRequestIds } from "@/lib/rbac";
 import { logAuditEvent } from "@/lib/audit";
+import { parseVendorFields } from "@/lib/procurement-vendors";
+import { PG_FOREIGN_KEY_VIOLATION, isUuid, pgErrorCode } from "@/lib/validation";
 
-async function getVendorPayload(id: string) {
+async function getVendorPayload(id: string, user: SessionUser) {
   const vendor = await db.query.vendors.findFirst({
     where: eq(vendors.id, id),
     with: {
@@ -13,13 +15,13 @@ async function getVendorPayload(id: string) {
         columns: { id: true, requestNumber: true, title: true, status: true },
       },
       quotations: {
-        columns: { id: true, amount: true, submittedAt: true, isSelected: true },
+        columns: { id: true, procurementRequestId: true, amount: true, submittedAt: true, isSelected: true },
       },
       purchaseOrders: {
-        columns: { id: true, poNumber: true, amount: true, status: true },
+        columns: { id: true, procurementRequestId: true, poNumber: true, amount: true, status: true },
       },
       invoices: {
-        columns: { id: true, invoiceNumber: true, amount: true, status: true, paymentStatus: true },
+        columns: { id: true, procurementRequestId: true, invoiceNumber: true, amount: true, status: true, paymentStatus: true },
       },
     },
   });
@@ -28,8 +30,16 @@ async function getVendorPayload(id: string) {
     return null;
   }
 
+  const accessibleRequestIds = await getAccessibleProcurementRequestIds(user);
+  const canSee = (procurementRequestId: string) =>
+    accessibleRequestIds === null || accessibleRequestIds.includes(procurementRequestId);
+
   return {
     ...vendor,
+    selectedProcurementRequests: vendor.selectedProcurementRequests.filter((request) => canSee(request.id)),
+    quotations: vendor.quotations.filter((quotation) => canSee(quotation.procurementRequestId)),
+    purchaseOrders: vendor.purchaseOrders.filter((purchaseOrder) => canSee(purchaseOrder.procurementRequestId)),
+    invoices: vendor.invoices.filter((invoice) => canSee(invoice.procurementRequestId)),
     requestCount: vendor.selectedProcurementRequests.length,
     quotationCount: vendor.quotations.length,
     purchaseOrderCount: vendor.purchaseOrders.length,
@@ -43,12 +53,14 @@ export async function GET(
 ) {
   try {
     const session = await getSession();
+    const accessError = ensureEditAccess(session?.user);
+    if (accessError) return accessError;
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
     const { id } = await params;
-    const vendor = await getVendorPayload(id);
+    const vendor = isUuid(id) ? await getVendorPayload(id, session.user) : null;
 
     if (!vendor) {
       return NextResponse.json({ error: "Vendor not found" }, { status: 404 });
@@ -74,37 +86,29 @@ export async function PUT(
     }
 
     const { id } = await params;
-    const existingVendor = await db.query.vendors.findFirst({
-      where: eq(vendors.id, id),
-    });
+    const existingVendor = isUuid(id)
+      ? await db.query.vendors.findFirst({
+          where: eq(vendors.id, id),
+        })
+      : null;
 
     if (!existingVendor) {
       return NextResponse.json({ error: "Vendor not found" }, { status: 404 });
     }
 
-    const body = await request.json();
-    const name = typeof body.name === "string" ? body.name.trim() : existingVendor.name;
-
-    if (!name) {
-      return NextResponse.json({ error: "Vendor name is required" }, { status: 400 });
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
+    }
+    const parsed = parseVendorFields(body && typeof body === "object" ? body : {});
+    if ("error" in parsed) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
     }
 
     const [updatedVendor] = await db
       .update(vendors)
       .set({
-        name,
-        contactPerson: typeof body.contactPerson === "string" ? body.contactPerson.trim() || null : existingVendor.contactPerson,
-        email: typeof body.email === "string" ? body.email.trim() || null : existingVendor.email,
-        phone: typeof body.phone === "string" ? body.phone.trim() || null : existingVendor.phone,
-        address: typeof body.address === "string" ? body.address.trim() || null : existingVendor.address,
-        website: typeof body.website === "string" ? body.website.trim() || null : existingVendor.website,
-        taxId: typeof body.taxId === "string" ? body.taxId.trim() || null : existingVendor.taxId,
-        bankAccountName: typeof body.bankAccountName === "string" ? body.bankAccountName.trim() || null : existingVendor.bankAccountName,
-        bankAccountNumber: typeof body.bankAccountNumber === "string" ? body.bankAccountNumber.trim() || null : existingVendor.bankAccountNumber,
-        bankName: typeof body.bankName === "string" ? body.bankName.trim() || null : existingVendor.bankName,
-        category: typeof body.category === "string" ? body.category.trim() || null : existingVendor.category,
-        notes: typeof body.notes === "string" ? body.notes.trim() || null : existingVendor.notes,
-        isActive: typeof body.isActive === "boolean" ? body.isActive : existingVendor.isActive,
+        ...parsed.values,
         updatedAt: new Date(),
       })
       .where(eq(vendors.id, id))
@@ -119,7 +123,7 @@ export async function PUT(
       request,
     });
 
-    const vendor = await getVendorPayload(id);
+    const vendor = await getVendorPayload(id, session.user);
     return NextResponse.json({ vendor });
   } catch (error) {
     console.error("Error updating vendor:", error);
@@ -140,34 +144,37 @@ export async function DELETE(
     }
 
     const { id } = await params;
-    const existingVendor = await db.query.vendors.findFirst({
-      where: eq(vendors.id, id),
-    });
+    const existingVendor = isUuid(id)
+      ? await db.query.vendors.findFirst({
+          where: eq(vendors.id, id),
+        })
+      : null;
 
     if (!existingVendor) {
       return NextResponse.json({ error: "Vendor not found" }, { status: 404 });
     }
 
+    const linkedCounts = await Promise.all([
+      db.select({ value: count() }).from(procurementRequests).where(eq(procurementRequests.selectedVendorId, id)),
+      db.select({ value: count() }).from(vendorQuotations).where(eq(vendorQuotations.vendorId, id)),
+      db.select({ value: count() }).from(purchaseOrders).where(eq(purchaseOrders.vendorId, id)),
+      db.select({ value: count() }).from(supplierInvoices).where(eq(supplierInvoices.vendorId, id)),
+    ]);
+    const vendorInUseResponse = () => NextResponse.json(
+      { error: "Vendor cannot be deleted while linked procurement records still exist. Deactivate it instead." },
+      { status: 409 }
+    );
+    if (linkedCounts.some(([row]) => (row?.value ?? 0) > 0)) {
+      return vendorInUseResponse();
+    }
+
     try {
       await db.delete(vendors).where(eq(vendors.id, id));
     } catch (error) {
-      const isForeignKeyViolation =
-        typeof error === "object"
-        && error !== null
-        && (
-          ("code" in error && error.code === "23503")
-          || ("message" in error && typeof error.message === "string" && error.message.toLowerCase().includes("foreign key"))
-        );
-
-      if (isForeignKeyViolation) {
-        return NextResponse.json(
-          { error: "Vendor cannot be deleted while linked procurement records still exist" },
-          { status: 409 }
-        );
+      if (pgErrorCode(error) === PG_FOREIGN_KEY_VIOLATION) {
+        return vendorInUseResponse();
       }
-
-      console.error("Error deleting vendor:", error);
-      return NextResponse.json({ error: "Internal Server Error" }, { status: 500 });
+      throw error;
     }
 
     await logAuditEvent({

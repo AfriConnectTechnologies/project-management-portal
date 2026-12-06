@@ -8,6 +8,7 @@ import {
   getRequiredProcurementApprovalThreshold,
 } from "@/lib/procurement-approval";
 import { getProcurementBudgetSnapshot } from "@/lib/procurement-finance";
+import { getApprovalTierAmount, sumLineItems } from "@/lib/procurement-request";
 
 export async function getProcurementRequestWithRelations(procurementRequestId: string) {
   const procurementRequest = await db.query.procurementRequests.findFirst({
@@ -106,10 +107,15 @@ export async function getProcurementRequestWithRelations(procurementRequestId: s
   const budgetSnapshot = await getProcurementBudgetSnapshot({
     projectId: procurementRequest.projectId,
     budgetAllocationId: procurementRequest.budgetAllocationId,
-    excludeRequestId: procurementRequest.id,
   });
-  const approvalRole = getRequiredProcurementApprovalRole(procurementRequest.estimatedAmount);
-  const approvalThreshold = getRequiredProcurementApprovalThreshold(procurementRequest.estimatedAmount);
+  const approvalTierAmount = getApprovalTierAmount([
+    procurementRequest.estimatedAmount,
+    sumLineItems(procurementRequest.lineItems),
+    procurementRequest.quotations.find((quotation) => quotation.isSelected)?.amount,
+    procurementRequest.purchaseOrder?.amount,
+  ]);
+  const approvalRole = getRequiredProcurementApprovalRole(approvalTierAmount);
+  const approvalThreshold = getRequiredProcurementApprovalThreshold(approvalTierAmount);
 
   return {
     procurementRequest,
@@ -117,7 +123,7 @@ export async function getProcurementRequestWithRelations(procurementRequestId: s
     approvalRule: {
       requiredRole: approvalRole,
       thresholdAmount: approvalThreshold,
-      label: getProcurementApprovalLabel(procurementRequest.estimatedAmount),
+      label: getProcurementApprovalLabel(approvalTierAmount),
     },
   };
 }

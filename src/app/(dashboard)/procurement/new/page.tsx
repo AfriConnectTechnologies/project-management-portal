@@ -281,7 +281,17 @@ export default function NewProcurementPage() {
       })
       .filter((item): item is NormalizedLineItemPayload => item !== null);
 
-    const estimatedAmount = formData.estimatedAmount || lineItemsTotal.toString();
+    const normalizedTotal = normalizedItems.reduce((sum, item) => sum + item.totalPrice, 0);
+    const estimatedAmount = formData.estimatedAmount || normalizedTotal.toString();
+
+    if (normalizedItems.length > 0 && Math.round(Number(estimatedAmount)) !== normalizedTotal) {
+      setError(
+        t("site.procurement_estimate_must_match_line_items", {
+          defaultValue: `The estimated amount must equal the line items total (${formatCurrency(normalizedTotal, "ETB")}).`,
+        })
+      );
+      return;
+    }
 
     if (!formData.title.trim() || !formData.projectId || !estimatedAmount || normalizedItems.length === 0) {
       setError(

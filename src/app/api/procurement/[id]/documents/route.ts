@@ -6,12 +6,13 @@ import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand } from "@aws-sd
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { db, goodsReceipts, procurementDocuments, purchaseOrders, supplierInvoices, vendorQuotations } from "@/db";
 import { getSession } from "@/lib/auth";
-import { canAccessProcurementRequest, ensureEditAccess } from "@/lib/rbac";
 import { logAuditEvent } from "@/lib/audit";
 import { r2Client, R2_BUCKET, R2_PUBLIC_URL } from "@/lib/storage";
-import { PROCUREMENT_DOCUMENT_TYPES, type ProcurementDocumentType } from "@/lib/procurement";
+import { PROCUREMENT_DOCUMENT_TYPES, isProcurementReadOnly, type ProcurementDocumentType } from "@/lib/procurement";
+import { procurementDocumentKey } from "@/lib/procurement-documents";
+import { ensureProcurementReadAccess, ensureProcurementWriteAccess } from "@/lib/procurement-request";
+import { checkUpload, isUuid, parseText } from "@/lib/validation";
 
-const MAX_UPLOAD_BYTES = Number(process.env.MAX_UPLOAD_BYTES ?? 25 * 1024 * 1024);
 const STREAM_UPLOAD_THRESHOLD_BYTES = Number(process.env.STREAM_UPLOAD_THRESHOLD_BYTES ?? 5 * 1024 * 1024);
 
 export async function GET(
@@ -25,10 +26,8 @@ export async function GET(
     }
 
     const { id } = await params;
-    const hasAccess = await canAccessProcurementRequest(session.user, id);
-    if (!hasAccess) {
-      return NextResponse.json({ error: "Procurement request not found" }, { status: 404 });
-    }
+    const readError = await ensureProcurementReadAccess(session.user, id);
+    if (readError) return readError;
 
     const documents = await db.query.procurementDocuments.findMany({
       where: eq(procurementDocuments.procurementRequestId, id),
@@ -42,14 +41,7 @@ export async function GET(
 
     const documentsWithUrls = await Promise.all(
       documents.map(async (document) => {
-        let key = document.url;
-        if (R2_PUBLIC_URL && document.url.startsWith(R2_PUBLIC_URL)) {
-          key = document.url.replace(`${R2_PUBLIC_URL}/`, "");
-        } else if (document.url.startsWith("/uploads/")) {
-          key = document.url.replace("/uploads/", "");
-        } else {
-          key = document.url.replace(/^https?:\/\/[^/]+\//, "");
-        }
+        const key = procurementDocumentKey(document.url);
 
         const command = new GetObjectCommand({ Bucket: R2_BUCKET, Key: key });
         const signedUrl = await getSignedUrl(r2Client, command, { expiresIn: 3600 });
@@ -70,35 +62,33 @@ export async function POST(
 ) {
   try {
     const session = await getSession();
-    const accessError = ensureEditAccess(session?.user);
-    if (accessError) return accessError;
+    const { id } = await params;
+    const access = await ensureProcurementWriteAccess(session?.user, id);
+    if (access.error) return access.error;
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
-
-    const { id } = await params;
-    const hasAccess = await canAccessProcurementRequest(session.user, id);
-    if (!hasAccess) {
-      return NextResponse.json({ error: "Procurement request not found" }, { status: 404 });
+    if (isProcurementReadOnly(access.procurementRequest.status)) {
+      return NextResponse.json({ error: "Documents cannot be added to a closed procurement request" }, { status: 409 });
     }
 
     const formData = await request.formData();
-    const file = formData.get("file") as File | null;
-    const name = formData.get("name") as string | null;
+    const file = formData.get("file");
+    const name = parseText(formData.get("name"), 255);
 
-    if (!file) {
+    if (!(file instanceof File)) {
       return NextResponse.json({ error: "No file provided" }, { status: 400 });
     }
-
-    if (file.size > MAX_UPLOAD_BYTES) {
-      return NextResponse.json(
-        { error: `File exceeds the ${MAX_UPLOAD_BYTES} byte upload limit` },
-        { status: 413 }
-      );
+    if (name === undefined) {
+      return NextResponse.json({ error: "name must be at most 255 characters" }, { status: 400 });
     }
 
-    const fileExtension = file.name.split(".").pop() || "bin";
-    const fileName = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${fileExtension}`;
+    const upload = checkUpload(file);
+    if (!upload.ok) {
+      return NextResponse.json({ error: upload.error }, { status: 400 });
+    }
+
+    const fileName = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${upload.extension}`;
     const key = `procurement/${id}/${fileName}`;
     const uploadBody =
       file.size >= STREAM_UPLOAD_THRESHOLD_BYTES
@@ -108,10 +98,19 @@ export async function POST(
     const documentType: ProcurementDocumentType = PROCUREMENT_DOCUMENT_TYPES.includes(rawDocumentType as ProcurementDocumentType)
       ? (rawDocumentType as ProcurementDocumentType)
       : "other";
-    const quotationId = (formData.get("quotationId") as string) || null;
-    const purchaseOrderId = (formData.get("purchaseOrderId") as string) || null;
-    const goodsReceiptId = (formData.get("goodsReceiptId") as string) || null;
-    const supplierInvoiceId = (formData.get("supplierInvoiceId") as string) || null;
+    const linkedId = (field: string) => {
+      const value = formData.get(field);
+      return typeof value === "string" && value.trim() ? value.trim() : null;
+    };
+    const quotationId = linkedId("quotationId");
+    const purchaseOrderId = linkedId("purchaseOrderId");
+    const goodsReceiptId = linkedId("goodsReceiptId");
+    const supplierInvoiceId = linkedId("supplierInvoiceId");
+    for (const [field, value] of Object.entries({ quotationId, purchaseOrderId, goodsReceiptId, supplierInvoiceId })) {
+      if (value && !isUuid(value)) {
+        return NextResponse.json({ error: `Invalid ${field}` }, { status: 400 });
+      }
+    }
 
     const [
       quotationRecord,
@@ -202,7 +201,8 @@ export async function POST(
         Bucket: R2_BUCKET,
         Key: key,
         Body: uploadBody,
-        ContentType: file.type || "application/octet-stream",
+        ContentType: upload.contentType,
+        ContentDisposition: "attachment",
       })
     );
 
@@ -220,8 +220,8 @@ export async function POST(
             goodsReceiptId,
             supplierInvoiceId,
             documentType,
-            name: name || file.name,
-            type: file.type || "application/octet-stream",
+            name: name ?? (file.name.slice(0, 255) || fileName),
+            type: upload.contentType,
             url: fileUrl,
             size: file.size,
             uploadedBy: session.userId,

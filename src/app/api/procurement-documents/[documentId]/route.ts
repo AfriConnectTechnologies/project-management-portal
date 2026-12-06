@@ -3,9 +3,13 @@ import { eq } from "drizzle-orm";
 import { DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { db, procurementDocuments } from "@/db";
 import { getSession } from "@/lib/auth";
-import { canAccessProcurementRequest, ensureEditAccess } from "@/lib/rbac";
+import { ensureEditAccess } from "@/lib/rbac";
 import { logAuditEvent } from "@/lib/audit";
 import { r2Client, R2_BUCKET } from "@/lib/storage";
+import { isProcurementReadOnly } from "@/lib/procurement";
+import { procurementDocumentKey } from "@/lib/procurement-documents";
+import { ensureProcurementWriteAccess } from "@/lib/procurement-request";
+import { isUuid } from "@/lib/validation";
 
 export async function DELETE(
   request: NextRequest,
@@ -20,22 +24,27 @@ export async function DELETE(
     }
 
     const { documentId } = await params;
-    const document = await db.query.procurementDocuments.findFirst({
-      where: eq(procurementDocuments.id, documentId),
-    });
+    const document = isUuid(documentId)
+      ? await db.query.procurementDocuments.findFirst({
+          where: eq(procurementDocuments.id, documentId),
+        })
+      : null;
 
     if (!document) {
       return NextResponse.json({ error: "Document not found" }, { status: 404 });
     }
 
-    const hasAccess = await canAccessProcurementRequest(session.user, document.procurementRequestId);
-    if (!hasAccess) {
-      return NextResponse.json({ error: "Document not found" }, { status: 404 });
+    const access = await ensureProcurementWriteAccess(session.user, document.procurementRequestId);
+    if (access.error) {
+      return access.error.status === 404
+        ? NextResponse.json({ error: "Document not found" }, { status: 404 })
+        : access.error;
+    }
+    if (isProcurementReadOnly(access.procurementRequest.status)) {
+      return NextResponse.json({ error: "Documents on a closed procurement request can't be deleted" }, { status: 409 });
     }
 
-    const key = document.url.includes("/uploads/")
-      ? document.url.replace(/^\/uploads\//, "")
-      : document.url.replace(/^https?:\/\/[^/]+\//, "");
+    const key = procurementDocumentKey(document.url);
 
     await db.transaction(async (tx) => {
       await tx.delete(procurementDocuments).where(eq(procurementDocuments.id, documentId));

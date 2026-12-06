@@ -75,6 +75,8 @@ export default function ProcurementVendorsPage() {
   const [editingVendor, setEditingVendor] = useState<Vendor | null>(null);
   const [saving, setSaving] = useState(false);
   const [formData, setFormData] = useState(EMPTY_FORM);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const canEdit = currentUserRole !== null && EDIT_ROLES.has(currentUserRole);
 
@@ -86,10 +88,22 @@ export default function ProcurementVendorsPage() {
     try {
       const res = await fetch("/api/vendors");
       const data = await res.json();
+      if (!res.ok) {
+        setVendors([]);
+        setLoadError(
+          res.status === 403
+            ? t("site.vendor_directory_restricted", {
+                defaultValue: "The vendor directory is available to administrators and project managers.",
+              })
+            : data.error || t("site.an_error_occurred", { defaultValue: "An error occurred" })
+        );
+        return;
+      }
       setVendors(data.vendors || []);
     } catch (error) {
       console.error("Failed to fetch vendors:", error);
       setVendors([]);
+      setLoadError(t("site.an_error_occurred", { defaultValue: "An error occurred" }));
     } finally {
       setLoading(false);
     }
@@ -108,6 +122,13 @@ export default function ProcurementVendorsPage() {
   function resetForm() {
     setEditingVendor(null);
     setFormData(EMPTY_FORM);
+    setActionError(null);
+  }
+
+  function describeError(error: unknown) {
+    return error instanceof Error && error.message
+      ? error.message
+      : t("site.an_error_occurred", { defaultValue: "An error occurred" });
   }
 
   function openCreateDialog() {
@@ -117,6 +138,7 @@ export default function ProcurementVendorsPage() {
 
   function openEditDialog(vendor: Vendor) {
     setEditingVendor(vendor);
+    setActionError(null);
     setFormData({
       name: vendor.name,
       contactPerson: vendor.contactPerson || "",
@@ -138,8 +160,9 @@ export default function ProcurementVendorsPage() {
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
     setSaving(true);
+    setActionError(null);
 
-    const payload = {
+    const trimmed = {
       ...formData,
       name: formData.name.trim(),
       contactPerson: formData.contactPerson.trim(),
@@ -154,6 +177,14 @@ export default function ProcurementVendorsPage() {
       category: formData.category.trim(),
       notes: formData.notes.trim(),
     };
+    const payload = editingVendor
+      ? Object.fromEntries(
+          Object.entries(trimmed).filter(([key, value]) => {
+            const current = editingVendor[key as keyof Vendor];
+            return typeof value === "boolean" ? value !== current : value !== (current ?? "");
+          })
+        )
+      : trimmed;
 
     try {
       const res = await fetch(editingVendor ? `/api/vendors/${editingVendor.id}` : "/api/vendors", {
@@ -176,6 +207,7 @@ export default function ProcurementVendorsPage() {
       setDialogOpen(false);
     } catch (error) {
       console.error("Failed to save vendor:", error);
+      setActionError(describeError(error));
     } finally {
       setSaving(false);
     }
@@ -186,6 +218,7 @@ export default function ProcurementVendorsPage() {
       return;
     }
 
+    setActionError(null);
     try {
       const res = await fetch(`/api/vendors/${vendorId}`, { method: "DELETE" });
       const data = await res.json();
@@ -196,10 +229,12 @@ export default function ProcurementVendorsPage() {
       setVendors((prev) => prev.filter((vendor) => vendor.id !== vendorId));
     } catch (error) {
       console.error("Failed to delete vendor:", error);
+      setActionError(describeError(error));
     }
   }
 
   async function handleToggleStatus(vendor: Vendor) {
+    setActionError(null);
     try {
       const res = await fetch(`/api/vendors/${vendor.id}`, {
         method: "PUT",
@@ -214,6 +249,7 @@ export default function ProcurementVendorsPage() {
       setVendors((prev) => prev.map((entry) => (entry.id === data.vendor.id ? data.vendor : entry)));
     } catch (error) {
       console.error("Failed to update vendor status:", error);
+      setActionError(describeError(error));
     }
   }
 
@@ -270,6 +306,12 @@ export default function ProcurementVendorsPage() {
           )}
         </div>
       </header>
+
+      {(loadError || (actionError && !dialogOpen)) && (
+        <div role="alert" className="mb-6 rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive">
+          {loadError || actionError}
+        </div>
+      )}
 
       <div className="mb-8 flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
         <div className="relative w-full max-w-xl">
@@ -550,6 +592,9 @@ export default function ProcurementVendorsPage() {
                 : t("site.vendor_is_inactive", { defaultValue: "Vendor is inactive" })}
             </button>
 
+            {actionError && (
+              <p role="alert" className="text-sm text-destructive">{actionError}</p>
+            )}
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setDialogOpen(false)}>
                 {t("site.cancel", { defaultValue: "Cancel" })}

@@ -14,31 +14,23 @@ import { canAccessProject, ensureEditAccess, getAccessibleProjectIds } from "@/l
 import { logAuditEvent } from "@/lib/audit";
 import { getAdminUserIds, notifyUsers } from "@/lib/notifications";
 import {
+  ETB_ONLY_ERROR,
+  PROCUREMENT_PRIORITIES,
   type ProcurementApprovalStatus,
   type ProcurementStatus,
   buildProcurementLookupText,
   generateProcurementRequestNumber,
+  isEtbCurrency,
   isProcurementMethod,
   isProcurementRequestType,
-  normalizeOptionalText,
-  toRoundedAmount,
 } from "@/lib/procurement";
 import { getRequiredProcurementApprovalRole } from "@/lib/procurement-approval";
 import { getProcurementRequestWithRelations } from "@/lib/procurement-data";
+import { normalizeLineItems, sumLineItems } from "@/lib/procurement-request";
+import { MAX_AMOUNT, PG_UNIQUE_VIOLATION, isUuid, parseAmount, parseDateInput, parseText, pgErrorCode } from "@/lib/validation";
 import { getActiveUserById } from "@/lib/users";
 
-type NormalizedLineItem = {
-  description: string;
-  specification: string | null;
-  category: string | null;
-  quantity: number;
-  unit: string | null;
-  unitPrice: number;
-  totalPrice: number;
-};
-
 const PROCUREMENT_REQUEST_NUMBER_MAX_ATTEMPTS = 3;
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function isValidProcurementStatus(value: string): value is ProcurementStatus {
   return [
@@ -59,66 +51,6 @@ function isValidProcurementStatus(value: string): value is ProcurementStatus {
 
 function isValidProcurementApprovalStatus(value: string): value is ProcurementApprovalStatus {
   return ["not_started", "pending", "approved", "rejected"].includes(value);
-}
-
-function isUniqueConstraintError(error: unknown, constraintName: string): boolean {
-  return (
-    typeof error === "object"
-    && error !== null
-    && "code" in error
-    && error.code === "23505"
-    && "constraint" in error
-    && error.constraint === constraintName
-  );
-}
-
-function isValidUuid(value: string): boolean {
-  return UUID_REGEX.test(value);
-}
-
-function normalizeLineItems(value: unknown): NormalizedLineItem[] {
-  if (!Array.isArray(value)) {
-    return [];
-  }
-
-  return value
-    .map((item) => {
-      if (!item || typeof item !== "object") {
-        return null;
-      }
-
-      const description = typeof item.description === "string" ? item.description.trim() : "";
-      const rawQuantity = Number(item.quantity ?? 1);
-      const rawUnitPrice = Number(item.unitPrice ?? 0);
-      const rawTotalPrice = item.totalPrice !== undefined ? Number(item.totalPrice) : undefined;
-
-      if (
-        !description
-        || !Number.isFinite(rawQuantity)
-        || !Number.isFinite(rawUnitPrice)
-        || (rawTotalPrice !== undefined && !Number.isFinite(rawTotalPrice))
-      ) {
-        return null;
-      }
-
-      const quantity = Math.max(1, Math.round(rawQuantity));
-      const unitPrice = Math.max(0, Math.round(rawUnitPrice));
-      const totalPrice = Math.max(
-        0,
-        Math.round(rawTotalPrice ?? quantity * unitPrice)
-      );
-
-      return {
-        description,
-        specification: typeof item.specification === "string" ? item.specification.trim() || null : null,
-        category: typeof item.category === "string" ? item.category.trim() || null : null,
-        quantity,
-        unit: typeof item.unit === "string" ? item.unit.trim() || null : null,
-        unitPrice,
-        totalPrice,
-      };
-    })
-    .filter((item): item is NormalizedLineItem => item !== null);
 }
 
 async function getApprovalRecipients(projectId: string, amount: number, requesterId: string) {
@@ -160,7 +92,7 @@ export async function GET(request: NextRequest) {
     const accessibleProjectIds = await getAccessibleProjectIds(session.user);
 
     if (projectId) {
-      const hasAccess = await canAccessProject(session.user, projectId);
+      const hasAccess = isUuid(projectId) && await canAccessProject(session.user, projectId);
       if (!hasAccess) {
         return NextResponse.json({ error: "Project not found" }, { status: 404 });
       }
@@ -228,56 +160,88 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const body = await request.json();
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
+    }
     const projectId = typeof body.projectId === "string" ? body.projectId : "";
-    const title = typeof body.title === "string" ? body.title.trim() : "";
-    const estimatedAmount = toRoundedAmount(body.estimatedAmount);
+    const title = parseText(body.title, 255);
+    const hasEstimateInput = body.estimatedAmount !== undefined && body.estimatedAmount !== null && body.estimatedAmount !== "";
+    let estimatedAmount = hasEstimateInput ? parseAmount(body.estimatedAmount) : null;
 
-    if (!projectId || !title || estimatedAmount === null || estimatedAmount <= 0) {
+    const normalizedLineItems = normalizeLineItems(body.lineItems);
+    if ("error" in normalizedLineItems) {
+      return NextResponse.json({ error: normalizedLineItems.error }, { status: 400 });
+    }
+    const lineItems = normalizedLineItems.items;
+    if (lineItems.length > 0) {
+      const lineItemsTotal = sumLineItems(lineItems);
+      if (!hasEstimateInput) {
+        estimatedAmount = lineItemsTotal > 0 && lineItemsTotal <= MAX_AMOUNT ? lineItemsTotal : null;
+      } else if (estimatedAmount !== null && estimatedAmount !== lineItemsTotal) {
+        return NextResponse.json(
+          { error: `estimatedAmount must equal the line items total (${lineItemsTotal.toLocaleString()} ETB)` },
+          { status: 400 }
+        );
+      }
+    }
+
+    if (!projectId || !title || estimatedAmount === null) {
       return NextResponse.json(
-        { error: "projectId, title, and a positive estimatedAmount are required" },
+        { error: "projectId, a title of at most 255 characters, and a positive estimatedAmount of at most 2,000,000,000 are required" },
         { status: 400 }
       );
     }
 
-    const hasProjectAccess = await canAccessProject(session.user, projectId);
+    const hasProjectAccess = isUuid(projectId) && await canAccessProject(session.user, projectId);
     if (!hasProjectAccess) {
       return NextResponse.json({ error: "Project not found" }, { status: 404 });
     }
 
-    const budgetAllocationId = normalizeOptionalText(body.budgetAllocationId);
+    const optionalId = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : null);
+
+    const budgetAllocationId = optionalId(body.budgetAllocationId);
     if (budgetAllocationId) {
-      const budgetAllocation = await db.query.budgetAllocations.findFirst({
-        where: eq(budgetAllocations.id, budgetAllocationId),
-        columns: { id: true, projectId: true },
-      });
+      const budgetAllocation = isUuid(budgetAllocationId)
+        ? await db.query.budgetAllocations.findFirst({
+            where: eq(budgetAllocations.id, budgetAllocationId),
+            columns: { id: true, projectId: true },
+          })
+        : null;
 
       if (!budgetAllocation || budgetAllocation.projectId !== projectId) {
         return NextResponse.json({ error: "Budget allocation not found for the selected project" }, { status: 404 });
       }
     }
 
-    const taskId = normalizeOptionalText(body.taskId);
+    const taskId = optionalId(body.taskId);
     if (taskId) {
-      const task = await db.query.tasks.findFirst({
-        where: eq(tasks.id, taskId),
-        columns: { id: true, projectId: true },
-      });
+      const task = isUuid(taskId)
+        ? await db.query.tasks.findFirst({
+            where: eq(tasks.id, taskId),
+            columns: { id: true, projectId: true },
+          })
+        : null;
 
       if (!task || task.projectId !== projectId) {
         return NextResponse.json({ error: "Task not found for the selected project" }, { status: 404 });
       }
     }
 
-    const selectedVendorId = normalizeOptionalText(body.selectedVendorId);
+    const selectedVendorId = optionalId(body.selectedVendorId);
     if (selectedVendorId) {
-      const vendor = await db.query.vendors.findFirst({
-        where: eq(vendors.id, selectedVendorId),
-        columns: { id: true },
-      });
+      const vendor = isUuid(selectedVendorId)
+        ? await db.query.vendors.findFirst({
+            where: eq(vendors.id, selectedVendorId),
+            columns: { id: true, isActive: true },
+          })
+        : null;
 
       if (!vendor) {
         return NextResponse.json({ error: "Vendor not found" }, { status: 404 });
+      }
+      if (!vendor.isActive) {
+        return NextResponse.json({ error: "This vendor is deactivated" }, { status: 400 });
       }
     }
 
@@ -288,35 +252,34 @@ export async function POST(request: NextRequest) {
       ? body.procurementMethod
       : "request_for_quotation";
     const submitForApproval = body.submitForApproval === true;
-    const lineItems = normalizeLineItems(body.lineItems);
-    const description = normalizeOptionalText(body.description);
-    const justification = normalizeOptionalText(body.justification);
-    const notes = normalizeOptionalText(body.notes);
-    const procurementOfficerId = normalizeOptionalText(body.procurementOfficerId);
-    const currency = typeof body.currency === "string" && body.currency.trim() ? body.currency.trim() : "ETB";
-    const neededByDate = normalizeOptionalText(body.neededByDate);
-    const priority = typeof body.priority === "string" && body.priority.trim() ? body.priority.trim() : "medium";
+    const description = parseText(body.description, 10_000);
+    const justification = parseText(body.justification, 10_000);
+    const notes = parseText(body.notes, 10_000);
+    if (description === undefined || justification === undefined || notes === undefined) {
+      return NextResponse.json({ error: "Description, justification and notes must be at most 10,000 characters" }, { status: 400 });
+    }
+    if (!isEtbCurrency(body.currency)) {
+      return NextResponse.json({ error: ETB_ONLY_ERROR }, { status: 400 });
+    }
+    const currency = "ETB";
+    const priority = body.priority === undefined || body.priority === null || body.priority === ""
+      ? "medium"
+      : body.priority;
+    if (!PROCUREMENT_PRIORITIES.includes(priority)) {
+      return NextResponse.json({ error: `priority must be one of: ${PROCUREMENT_PRIORITIES.join(", ")}` }, { status: 400 });
+    }
 
+    const procurementOfficerId = optionalId(body.procurementOfficerId);
     if (procurementOfficerId) {
-      if (!isValidUuid(procurementOfficerId)) {
-        return NextResponse.json(
-          { error: "procurementOfficerId must be a valid UUID" },
-          { status: 400 }
-        );
-      }
-
-      const procurementOfficer = await getActiveUserById(procurementOfficerId);
+      const procurementOfficer = isUuid(procurementOfficerId) ? await getActiveUserById(procurementOfficerId) : null;
       if (!procurementOfficer) {
         return NextResponse.json({ error: "Procurement officer not found" }, { status: 404 });
       }
     }
 
-    let parsedNeededByDate: Date | null = null;
-    if (neededByDate) {
-      parsedNeededByDate = new Date(neededByDate);
-      if (Number.isNaN(parsedNeededByDate.getTime())) {
-        return NextResponse.json({ error: "neededByDate must be a valid date" }, { status: 400 });
-      }
+    const parsedNeededByDate = parseDateInput(body.neededByDate);
+    if (parsedNeededByDate === undefined) {
+      return NextResponse.json({ error: "neededByDate must be a valid date" }, { status: 400 });
     }
 
     let createdRequest: typeof procurementRequests.$inferSelect | null = null;
@@ -382,14 +345,11 @@ export async function POST(request: NextRequest) {
         });
         break;
       } catch (error) {
-        if (
-          isUniqueConstraintError(error, "procurement_requests_request_number_key")
-          && attempt < PROCUREMENT_REQUEST_NUMBER_MAX_ATTEMPTS - 1
-        ) {
+        if (pgErrorCode(error) === PG_UNIQUE_VIOLATION && attempt < PROCUREMENT_REQUEST_NUMBER_MAX_ATTEMPTS - 1) {
           continue;
         }
 
-        if (isUniqueConstraintError(error, "procurement_requests_request_number_key")) {
+        if (pgErrorCode(error) === PG_UNIQUE_VIOLATION) {
           console.error("Failed to generate a unique procurement request number:", error);
           return NextResponse.json(
             { error: "Unable to generate a unique procurement request number. Please try again." },

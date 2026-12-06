@@ -1,8 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
-import { eq, sql } from "drizzle-orm";
-import { db, procurementApprovals, procurementRequests, projects } from "@/db";
+import { and, eq, sql } from "drizzle-orm";
+import {
+  db,
+  procurementApprovals,
+  procurementRequestItems,
+  procurementRequests,
+  projects,
+  purchaseOrders,
+  vendorQuotations,
+} from "@/db";
 import { getSession } from "@/lib/auth";
-import { canAccessProcurementRequest, ensureEditAccess } from "@/lib/rbac";
+import { canManageProject, ensureEditAccess } from "@/lib/rbac";
 import { logAuditEvent } from "@/lib/audit";
 import { createNotification } from "@/lib/notifications";
 import {
@@ -12,7 +20,8 @@ import {
 } from "@/lib/procurement-approval";
 import { getProcurementRequestWithRelations } from "@/lib/procurement-data";
 import { ensureProcurementBudgetAvailable, syncProcurementRequestFinancials } from "@/lib/procurement-finance";
-import { toRoundedAmount } from "@/lib/procurement";
+import { ensureProcurementReadAccess, getApprovalTierAmount, sumLineItems } from "@/lib/procurement-request";
+import { parseAmount, parseText } from "@/lib/validation";
 
 class ProcurementApprovalError extends Error {
   status: number;
@@ -38,12 +47,13 @@ export async function POST(
     }
 
     const { id } = await params;
-    const hasAccess = await canAccessProcurementRequest(session.user, id);
-    if (!hasAccess) {
-      return NextResponse.json({ error: "Procurement request not found" }, { status: 404 });
-    }
+    const readError = await ensureProcurementReadAccess(session.user, id);
+    if (readError) return readError;
 
-    const body = await request.json();
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
+    }
     if (body?.decision !== "approved" && body?.decision !== "rejected") {
       return NextResponse.json(
         { error: "decision must be either approved or rejected" },
@@ -51,7 +61,10 @@ export async function POST(
       );
     }
     const decision = body.decision;
-    const comments = typeof body.comments === "string" ? body.comments.trim() || null : null;
+    const comments = parseText(body.comments, 10_000);
+    if (comments === undefined) {
+      return NextResponse.json({ error: "comments must be text of at most 10,000 characters" }, { status: 400 });
+    }
     const rawApprovedAmount = body.approvedAmount;
 
     const approvalResult = await db.transaction(async (tx) => {
@@ -88,15 +101,51 @@ export async function POST(
         });
       }
 
-      const approvedAmount = toRoundedAmount(
-        rawApprovedAmount ?? procurementRequest.approvedAmount ?? procurementRequest.estimatedAmount
-      );
+      if (procurementRequest.requesterId === session.userId) {
+        throw new ProcurementApprovalError(403, {
+          error: "You cannot approve or reject your own procurement request",
+        });
+      }
 
-      if (decision === "approved" && (approvedAmount === null || approvedAmount <= 0)) {
+      if (!(await canManageProject(session.user, procurementRequest.projectId))) {
+        throw new ProcurementApprovalError(403, {
+          error: "Only the project's manager or an admin can approve or reject this request",
+        });
+      }
+
+      const hasApprovedAmountInput =
+        rawApprovedAmount !== undefined && rawApprovedAmount !== null && rawApprovedAmount !== "";
+      const approvedAmount = decision === "approved"
+        ? parseAmount(hasApprovedAmountInput ? rawApprovedAmount : procurementRequest.estimatedAmount)
+        : null;
+
+      if (decision === "approved" && approvedAmount === null) {
         throw new ProcurementApprovalError(400, { error: "approvedAmount must be a positive number" });
       }
 
-      const approvalCheckAmount = approvedAmount ?? procurementRequest.estimatedAmount;
+      const lineItemRows = await tx
+        .select({ totalPrice: procurementRequestItems.totalPrice })
+        .from(procurementRequestItems)
+        .where(eq(procurementRequestItems.procurementRequestId, id));
+      const [selectedQuotation] = await tx
+        .select({ amount: vendorQuotations.amount })
+        .from(vendorQuotations)
+        .where(and(eq(vendorQuotations.procurementRequestId, id), eq(vendorQuotations.isSelected, true)))
+        .limit(1);
+      const [purchaseOrder] = await tx
+        .select({ amount: purchaseOrders.amount })
+        .from(purchaseOrders)
+        .where(eq(purchaseOrders.procurementRequestId, id))
+        .limit(1);
+
+      // A lower approvedAmount never lowers the tier: the largest amount on the request decides it.
+      const approvalCheckAmount = getApprovalTierAmount([
+        procurementRequest.estimatedAmount,
+        sumLineItems(lineItemRows),
+        selectedQuotation?.amount,
+        purchaseOrder?.amount,
+        approvedAmount,
+      ]);
 
       if (!canUserApproveProcurement(session.user.role, approvalCheckAmount)) {
         throw new ProcurementApprovalError(403, {
@@ -104,8 +153,7 @@ export async function POST(
         });
       }
 
-      const approvalMetadataAmount =
-        decision === "approved" ? approvalCheckAmount : procurementRequest.estimatedAmount;
+      const approvalMetadataAmount = approvalCheckAmount;
 
       if (decision === "approved") {
         const approvedDecisionAmount = approvedAmount;

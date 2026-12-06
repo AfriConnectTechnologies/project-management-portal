@@ -83,20 +83,40 @@ export type SupplierInvoiceStatus = (typeof SUPPLIER_INVOICE_STATUSES)[number];
 export type SupplierPaymentStatus = (typeof SUPPLIER_PAYMENT_STATUSES)[number];
 export type ProcurementDocumentType = (typeof PROCUREMENT_DOCUMENT_TYPES)[number];
 
-export const PROCUREMENT_ALLOWED_STATUS_TRANSITIONS: Record<ProcurementStatus, ProcurementStatus[]> = {
-  draft: ["submitted", "cancelled"],
-  submitted: ["approved", "rejected", "cancelled"],
-  approved: ["rfq_open", "po_issued", "cancelled"],
-  rfq_open: ["quotes_received", "cancelled"],
-  quotes_received: ["po_issued", "cancelled"],
-  po_issued: ["partially_received", "received", "cancelled"],
-  partially_received: ["received", "invoiced", "cancelled"],
-  received: ["invoiced", "cancelled"],
-  invoiced: ["paid", "cancelled"],
-  paid: [],
-  cancelled: [],
-  rejected: [],
-};
+export const PROCUREMENT_READ_ONLY_STATUSES: readonly ProcurementStatus[] = ["paid", "rejected", "cancelled"];
+export const PROCUREMENT_SOURCING_STATUSES: readonly ProcurementStatus[] = ["approved", "rfq_open", "quotes_received"];
+export const PROCUREMENT_CANCELLABLE_STATUSES: readonly ProcurementStatus[] = [
+  "draft",
+  "submitted",
+  "approved",
+  "rfq_open",
+  "quotes_received",
+];
+export const PROCUREMENT_FULFILMENT_STATUSES: readonly ProcurementStatus[] = [
+  "po_issued",
+  "partially_received",
+  "received",
+  "invoiced",
+  "paid",
+];
+export const PROCUREMENT_PRIORITIES = ["low", "medium", "high", "urgent"] as const;
+
+export function isProcurementReadOnly(status: string): boolean {
+  return PROCUREMENT_READ_ONLY_STATUSES.includes(status as ProcurementStatus);
+}
+
+export function getFulfilmentRank(status: string): number {
+  return PROCUREMENT_FULFILMENT_STATUSES.indexOf(status as ProcurementStatus);
+}
+
+export const ETB_ONLY_ERROR = "Record amounts in ETB";
+
+export function isEtbCurrency(value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return trimmed === "" || trimmed.toUpperCase() === "ETB";
+}
 
 export function isProcurementStatus(value: string): value is ProcurementStatus {
   return PROCUREMENT_STATUSES.includes(value as ProcurementStatus);
@@ -126,13 +146,6 @@ export function isSupplierPaymentStatus(value: string): value is SupplierPayment
   return SUPPLIER_PAYMENT_STATUSES.includes(value as SupplierPaymentStatus);
 }
 
-export function isAllowedProcurementTransition(
-  currentStatus: ProcurementStatus,
-  nextStatus: ProcurementStatus
-): boolean {
-  return PROCUREMENT_ALLOWED_STATUS_TRANSITIONS[currentStatus]?.includes(nextStatus) ?? false;
-}
-
 export function generateProcurementRequestNumber(date = new Date()): string {
   const year = date.getFullYear().toString().slice(-2);
   const month = String(date.getMonth() + 1).padStart(2, "0");
@@ -154,15 +167,6 @@ export function normalizeOptionalText(value: unknown): string | null {
 
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
-}
-
-export function toRoundedAmount(value: unknown): number | null {
-  const numericValue = Number(value);
-  if (!Number.isFinite(numericValue) || numericValue < 0) {
-    return null;
-  }
-
-  return Math.round(numericValue);
 }
 
 export function buildProcurementLookupText(payload: {

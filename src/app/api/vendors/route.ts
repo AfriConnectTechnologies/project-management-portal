@@ -2,57 +2,50 @@ import { NextRequest, NextResponse } from "next/server";
 import { asc } from "drizzle-orm";
 import { db, vendors } from "@/db";
 import { getSession } from "@/lib/auth";
-import { ensureEditAccess } from "@/lib/rbac";
+import { ensureEditAccess, getAccessibleProcurementRequestIds } from "@/lib/rbac";
 import { logAuditEvent } from "@/lib/audit";
+import { parseVendorFields } from "@/lib/procurement-vendors";
 
 export async function GET() {
   try {
     const session = await getSession();
+    const accessError = ensureEditAccess(session?.user);
+    if (accessError) return accessError;
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const vendorRows = await db.query.vendors.findMany({
-      columns: {
-        id: true,
-        name: true,
-        contactPerson: true,
-        email: true,
-        phone: true,
-        category: true,
-        isActive: true,
-        createdAt: true,
-      },
-      with: {
-        selectedProcurementRequests: {
-          columns: { id: true },
+    const [vendorRows, accessibleRequestIds] = await Promise.all([
+      db.query.vendors.findMany({
+        with: {
+          selectedProcurementRequests: {
+            columns: { id: true },
+          },
+          quotations: {
+            columns: { procurementRequestId: true },
+          },
+          purchaseOrders: {
+            columns: { procurementRequestId: true },
+          },
+          invoices: {
+            columns: { procurementRequestId: true },
+          },
         },
-        quotations: {
-          columns: { id: true },
-        },
-        purchaseOrders: {
-          columns: { id: true },
-        },
-        invoices: {
-          columns: { id: true },
-        },
-      },
-      orderBy: [asc(vendors.name)],
-    });
+        orderBy: [asc(vendors.name)],
+      }),
+      getAccessibleProcurementRequestIds(session.user),
+    ]);
 
-    const vendorList = vendorRows.map((vendor) => ({
-      id: vendor.id,
-      name: vendor.name,
-      contactPerson: vendor.contactPerson,
-      email: vendor.email,
-      phone: vendor.phone,
-      category: vendor.category,
-      isActive: vendor.isActive,
-      createdAt: vendor.createdAt,
-      requestCount: vendor.selectedProcurementRequests.length,
-      quotationCount: vendor.quotations.length,
-      purchaseOrderCount: vendor.purchaseOrders.length,
-      invoiceCount: vendor.invoices.length,
+    const accessible = accessibleRequestIds ? new Set(accessibleRequestIds) : null;
+    const countVisible = (requestIds: string[]) =>
+      accessible ? requestIds.filter((requestId) => accessible.has(requestId)).length : requestIds.length;
+
+    const vendorList = vendorRows.map(({ selectedProcurementRequests, quotations, purchaseOrders, invoices, ...vendor }) => ({
+      ...vendor,
+      requestCount: countVisible(selectedProcurementRequests.map((row) => row.id)),
+      quotationCount: countVisible(quotations.map((row) => row.procurementRequestId)),
+      purchaseOrderCount: countVisible(purchaseOrders.map((row) => row.procurementRequestId)),
+      invoiceCount: countVisible(invoices.map((row) => row.procurementRequestId)),
     }));
 
     return NextResponse.json({ vendors: vendorList });
@@ -71,8 +64,15 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const body = await request.json();
-    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
+    }
+    const parsed = parseVendorFields(body && typeof body === "object" ? body : {});
+    if ("error" in parsed) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
+    }
+    const { name, ...fields } = parsed.values;
 
     if (!name) {
       return NextResponse.json({ error: "Vendor name is required" }, { status: 400 });
@@ -81,19 +81,9 @@ export async function POST(request: NextRequest) {
     const [vendor] = await db
       .insert(vendors)
       .values({
+        ...fields,
         name,
-        contactPerson: typeof body.contactPerson === "string" ? body.contactPerson.trim() || null : null,
-        email: typeof body.email === "string" ? body.email.trim() || null : null,
-        phone: typeof body.phone === "string" ? body.phone.trim() || null : null,
-        address: typeof body.address === "string" ? body.address.trim() || null : null,
-        website: typeof body.website === "string" ? body.website.trim() || null : null,
-        taxId: typeof body.taxId === "string" ? body.taxId.trim() || null : null,
-        bankAccountName: typeof body.bankAccountName === "string" ? body.bankAccountName.trim() || null : null,
-        bankAccountNumber: typeof body.bankAccountNumber === "string" ? body.bankAccountNumber.trim() || null : null,
-        bankName: typeof body.bankName === "string" ? body.bankName.trim() || null : null,
-        category: typeof body.category === "string" ? body.category.trim() || null : null,
-        notes: typeof body.notes === "string" ? body.notes.trim() || null : null,
-        isActive: typeof body.isActive === "boolean" ? body.isActive : true,
+        isActive: fields.isActive ?? true,
       })
       .returning();
 

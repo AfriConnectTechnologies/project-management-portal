@@ -1,20 +1,27 @@
 import { NextRequest, NextResponse } from "next/server";
-import { and, eq } from "drizzle-orm";
-import { db, goodsReceipts, procurementRequests, supplierInvoices, vendors } from "@/db";
+import { and, eq, ne, sql } from "drizzle-orm";
+import { db, goodsReceipts, procurementRequests, purchaseOrders, supplierInvoices, vendors } from "@/db";
 import { getSession } from "@/lib/auth";
-import { canAccessProcurementRequest, ensureEditAccess } from "@/lib/rbac";
 import { logAuditEvent } from "@/lib/audit";
 import { getProcurementRequestWithRelations } from "@/lib/procurement-data";
-import { postSupplierInvoiceToFinancials, syncProcurementRequestFinancials } from "@/lib/procurement-finance";
-import { normalizeOptionalText, toRoundedAmount } from "@/lib/procurement";
+import {
+  ProcurementBudgetError,
+  postSupplierInvoiceToFinancials,
+  syncProcurementRequestFinancials,
+} from "@/lib/procurement-finance";
+import { ETB_ONLY_ERROR, isEtbCurrency, isProcurementReadOnly } from "@/lib/procurement";
+import { ensureProcurementReadAccess, ensureProcurementWriteAccess } from "@/lib/procurement-request";
+import { PG_UNIQUE_VIOLATION, isUuid, parseAmount, parseDateInput, parseText, pgErrorCode } from "@/lib/validation";
 
-function parseOptionalDate(value: unknown): Date | null {
-  if (typeof value !== "string" || !value.trim()) {
-    return null;
+class SupplierInvoiceError extends Error {
+  status: number;
+  body: Record<string, unknown>;
+
+  constructor(status: number, body: Record<string, unknown>) {
+    super(typeof body.error === "string" ? body.error : "Supplier invoice failed");
+    this.status = status;
+    this.body = body;
   }
-
-  const parsedDate = new Date(value);
-  return Number.isNaN(parsedDate.getTime()) ? null : parsedDate;
 }
 
 export async function GET(
@@ -28,10 +35,8 @@ export async function GET(
     }
 
     const { id } = await params;
-    const hasAccess = await canAccessProcurementRequest(session.user, id);
-    if (!hasAccess) {
-      return NextResponse.json({ error: "Procurement request not found" }, { status: 404 });
-    }
+    const readError = await ensureProcurementReadAccess(session.user, id);
+    if (readError) return readError;
 
     const invoices = await db.query.supplierInvoices.findMany({
       where: eq(supplierInvoices.procurementRequestId, id),
@@ -65,16 +70,11 @@ export async function POST(
 ) {
   try {
     const session = await getSession();
-    const accessError = ensureEditAccess(session?.user);
-    if (accessError) return accessError;
+    const { id } = await params;
+    const access = await ensureProcurementWriteAccess(session?.user, id);
+    if (access.error) return access.error;
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-
-    const { id } = await params;
-    const hasAccess = await canAccessProcurementRequest(session.user, id);
-    if (!hasAccess) {
-      return NextResponse.json({ error: "Procurement request not found" }, { status: 404 });
     }
 
     const procurementRequest = await db.query.procurementRequests.findFirst({
@@ -88,23 +88,40 @@ export async function POST(
       return NextResponse.json({ error: "Procurement request not found" }, { status: 404 });
     }
 
-    if (["cancelled", "rejected", "paid"].includes(procurementRequest.status)) {
+    if (isProcurementReadOnly(procurementRequest.status)) {
       return NextResponse.json(
         { error: "Invoices cannot be recorded for a closed procurement request" },
-        { status: 400 }
+        { status: 409 }
       );
     }
 
-    const body = await request.json();
-    const invoiceId = normalizeOptionalText(body.invoiceId);
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
+    }
+    const paymentDate = parseDateInput(body.paymentDate);
+    const paymentReference = parseText(body.paymentReference, 255);
+    if (paymentDate === undefined) {
+      return NextResponse.json({ error: "paymentDate must be a valid date" }, { status: 400 });
+    }
+    if (paymentReference === undefined) {
+      return NextResponse.json({ error: "paymentReference must be at most 255 characters" }, { status: 400 });
+    }
+
+    const invoiceId = typeof body.invoiceId === "string" && body.invoiceId.trim() ? body.invoiceId.trim() : null;
 
     if (invoiceId) {
-      const existingInvoice = await db.query.supplierInvoices.findFirst({
-        where: eq(supplierInvoices.id, invoiceId),
-      });
+      const existingInvoice = isUuid(invoiceId)
+        ? await db.query.supplierInvoices.findFirst({
+            where: eq(supplierInvoices.id, invoiceId),
+          })
+        : null;
 
       if (!existingInvoice || existingInvoice.procurementRequestId !== id) {
         return NextResponse.json({ error: "Supplier invoice not found" }, { status: 404 });
+      }
+      if (existingInvoice.status === "rejected") {
+        return NextResponse.json({ error: "A rejected invoice cannot be posted or paid" }, { status: 409 });
       }
 
       await db.transaction(async (tx) => {
@@ -113,8 +130,8 @@ export async function POST(
             invoiceId,
             actorUserId: session.userId,
             markAsPaid: body.markAsPaid === true,
-            paymentReference: typeof body.paymentReference === "string" ? body.paymentReference.trim() || null : null,
-            paymentDate: parseOptionalDate(body.paymentDate),
+            paymentReference,
+            paymentDate,
             executor: tx,
           });
 
@@ -136,28 +153,45 @@ export async function POST(
       return NextResponse.json(detail);
     }
 
-    if (!procurementRequest.purchaseOrder) {
+    const purchaseOrder = procurementRequest.purchaseOrder;
+    if (!purchaseOrder) {
       return NextResponse.json(
         { error: "A purchase order must exist before an invoice can be recorded" },
         { status: 400 }
       );
     }
+    if (purchaseOrder.status === "cancelled") {
+      return NextResponse.json({ error: "A cancelled purchase order cannot take invoices" }, { status: 409 });
+    }
+    if (!isEtbCurrency(body.currency)) {
+      return NextResponse.json({ error: ETB_ONLY_ERROR }, { status: 400 });
+    }
 
-    const vendorId =
-      normalizeOptionalText(body.vendorId)
-      ?? procurementRequest.selectedVendorId
-      ?? procurementRequest.purchaseOrder?.vendorId
-      ?? null;
-    const amount = toRoundedAmount(body.amount ?? procurementRequest.purchaseOrder?.amount ?? procurementRequest.approvedAmount ?? procurementRequest.estimatedAmount);
-    const invoiceNumber = typeof body.invoiceNumber === "string" ? body.invoiceNumber.trim() : "";
-    const invoiceDate = parseOptionalDate(body.invoiceDate);
-    const candidateGoodsReceiptId = normalizeOptionalText(body.goodsReceiptId);
+    const vendorIdInput = typeof body.vendorId === "string" && body.vendorId.trim() ? body.vendorId.trim() : null;
+    const vendorId = vendorIdInput ?? purchaseOrder.vendorId;
+    const hasAmountInput = body.amount !== undefined && body.amount !== null && body.amount !== "";
+    const amountInput = hasAmountInput ? parseAmount(body.amount) : null;
+    const invoiceNumber = parseText(body.invoiceNumber, 100);
+    const invoiceDate = parseDateInput(body.invoiceDate);
+    const dueDate = parseDateInput(body.dueDate);
+    const notes = parseText(body.notes, 10_000);
+    const candidateGoodsReceiptId =
+      typeof body.goodsReceiptId === "string" && body.goodsReceiptId.trim() ? body.goodsReceiptId.trim() : null;
 
-    if (!vendorId || amount === null || amount <= 0 || !invoiceNumber || !invoiceDate) {
+    if ((hasAmountInput && amountInput === null) || !invoiceNumber || !invoiceDate) {
       return NextResponse.json(
-        { error: "vendorId, invoiceNumber, invoiceDate, and a positive amount are required" },
+        { error: "invoiceNumber (at most 100 characters), a valid invoiceDate, and a positive amount are required" },
         { status: 400 }
       );
+    }
+    if (dueDate === undefined) {
+      return NextResponse.json({ error: "dueDate must be a valid date" }, { status: 400 });
+    }
+    if (notes === undefined) {
+      return NextResponse.json({ error: "notes must be at most 10,000 characters" }, { status: 400 });
+    }
+    if (vendorId !== purchaseOrder.vendorId) {
+      return NextResponse.json({ error: "The invoice vendor must match the purchase order vendor" }, { status: 400 });
     }
 
     const vendor = await db.query.vendors.findFirst({
@@ -171,13 +205,15 @@ export async function POST(
 
     let goodsReceiptId: string | null = null;
     if (candidateGoodsReceiptId) {
-      const goodsReceipt = await db.query.goodsReceipts.findFirst({
-        where: and(
-          eq(goodsReceipts.id, candidateGoodsReceiptId),
-          eq(goodsReceipts.procurementRequestId, procurementRequest.id)
-        ),
-        columns: { id: true },
-      });
+      const goodsReceipt = isUuid(candidateGoodsReceiptId)
+        ? await db.query.goodsReceipts.findFirst({
+            where: and(
+              eq(goodsReceipts.id, candidateGoodsReceiptId),
+              eq(goodsReceipts.procurementRequestId, procurementRequest.id)
+            ),
+            columns: { id: true },
+          })
+        : null;
 
       if (!goodsReceipt) {
         return NextResponse.json(
@@ -190,21 +226,61 @@ export async function POST(
     }
 
     await db.transaction(async (tx) => {
+      await tx.execute(
+        sql`SELECT ${procurementRequests.id} FROM ${procurementRequests} WHERE ${procurementRequests.id} = ${id} FOR UPDATE`
+      );
+
+      const [lockedRequest] = await tx
+        .select({
+          status: procurementRequests.status,
+          purchaseOrderId: purchaseOrders.id,
+          purchaseOrderAmount: purchaseOrders.amount,
+          purchaseOrderStatus: purchaseOrders.status,
+        })
+        .from(procurementRequests)
+        .leftJoin(purchaseOrders, eq(purchaseOrders.procurementRequestId, procurementRequests.id))
+        .where(eq(procurementRequests.id, id))
+        .limit(1);
+
+      if (!lockedRequest || isProcurementReadOnly(lockedRequest.status)) {
+        throw new SupplierInvoiceError(409, { error: "Invoices cannot be recorded for a closed procurement request" });
+      }
+      if (
+        !lockedRequest.purchaseOrderId
+        || lockedRequest.purchaseOrderAmount === null
+        || lockedRequest.purchaseOrderStatus === "cancelled"
+      ) {
+        throw new SupplierInvoiceError(409, { error: "A cancelled purchase order cannot take invoices" });
+      }
+
+      const [invoicedRow] = await tx
+        .select({ total: sql<number>`coalesce(sum(${supplierInvoices.amount}), 0)` })
+        .from(supplierInvoices)
+        .where(and(eq(supplierInvoices.procurementRequestId, id), ne(supplierInvoices.status, "rejected")));
+      const remainingAmount = Math.max(0, lockedRequest.purchaseOrderAmount - Math.round(Number(invoicedRow?.total ?? 0)));
+      const amount = amountInput ?? remainingAmount;
+
+      if (amount <= 0 || amount > remainingAmount) {
+        throw new SupplierInvoiceError(409, {
+          error: `Invoices on this purchase order cannot exceed its total; ${remainingAmount.toLocaleString()} ETB is left to invoice`,
+        });
+      }
+
       const [createdInvoice] = await tx
         .insert(supplierInvoices)
         .values({
           procurementRequestId: id,
-          purchaseOrderId: procurementRequest.purchaseOrder?.id ?? null,
+          purchaseOrderId: lockedRequest.purchaseOrderId,
           vendorId,
           goodsReceiptId,
           invoiceNumber,
           amount,
-          currency: typeof body.currency === "string" && body.currency.trim() ? body.currency.trim() : procurementRequest.currency,
-          status: body.markAsPaid === true ? "paid" : body.postToFinancials === true ? "approved" : "received",
-          paymentStatus: body.markAsPaid === true ? "paid" : "unpaid",
+          currency: "ETB",
+          status: "received",
+          paymentStatus: "unpaid",
           invoiceDate,
-          dueDate: parseOptionalDate(body.dueDate),
-          notes: typeof body.notes === "string" ? body.notes.trim() || null : null,
+          dueDate,
+          notes,
           createdBy: session.userId,
         })
         .returning();
@@ -214,8 +290,8 @@ export async function POST(
           invoiceId: createdInvoice.id,
           actorUserId: session.userId,
           markAsPaid: body.markAsPaid === true,
-          paymentReference: typeof body.paymentReference === "string" ? body.paymentReference.trim() || null : null,
-          paymentDate: parseOptionalDate(body.paymentDate),
+          paymentReference,
+          paymentDate,
           executor: tx,
         });
       } else {
@@ -231,12 +307,17 @@ export async function POST(
         request,
         executor: tx,
       });
-
     });
 
     const detail = await getProcurementRequestWithRelations(id);
     return NextResponse.json(detail, { status: 201 });
   } catch (error) {
+    if (error instanceof SupplierInvoiceError || error instanceof ProcurementBudgetError) {
+      return NextResponse.json(error.body, { status: error.status });
+    }
+    if (pgErrorCode(error) === PG_UNIQUE_VIOLATION) {
+      return NextResponse.json({ error: "Invoice number already recorded for this vendor" }, { status: 409 });
+    }
     console.error("Error saving supplier invoice:", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
