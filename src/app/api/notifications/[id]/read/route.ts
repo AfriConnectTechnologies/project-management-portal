@@ -3,6 +3,7 @@ import { db } from "@/db";
 import { notifications } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
 import { getSession } from "@/lib/auth";
+import { isUuid } from "@/lib/validation";
 
 export async function PATCH(
   request: NextRequest,
@@ -15,6 +16,9 @@ export async function PATCH(
     }
 
     const { id } = await params;
+    if (!isUuid(id)) {
+      return NextResponse.json({ error: "Notification not found" }, { status: 404 });
+    }
 
     const [updated] = await db
       .update(notifications)

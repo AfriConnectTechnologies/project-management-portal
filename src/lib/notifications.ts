@@ -1,7 +1,7 @@
 import "server-only";
 import { db } from "@/db";
-import { notifications, emailOutbox, users } from "@/db/schema";
-import { eq } from "drizzle-orm";
+import { notifications, emailOutbox, profiles, users } from "@/db/schema";
+import { and, eq } from "drizzle-orm";
 
 export type NotificationType =
   | "deadline_approaching"
@@ -36,10 +36,10 @@ export async function createNotification(params: {
   if (sendEmail) {
     const user = await db.query.users.findFirst({
       where: eq(users.id, userId),
-      columns: { email: true, firstName: true },
+      columns: { email: true, firstName: true, isActive: true },
     });
 
-    if (user) {
+    if (user?.isActive) {
       await db.insert(emailOutbox).values({
         kind: "notification",
         recipientEmail: user.email,
@@ -72,9 +72,10 @@ export async function notifyUsers(
  * Fetch all admin user IDs (useful for approval notifications).
  */
 export async function getAdminUserIds(): Promise<string[]> {
-  const admins = await db.query.users.findMany({
-    where: eq(users.role, "admin"),
-    columns: { id: true },
-  });
+  const admins = await db
+    .select({ id: users.id })
+    .from(users)
+    .innerJoin(profiles, eq(profiles.userId, users.id))
+    .where(and(eq(profiles.role, "admin"), eq(users.isActive, true)));
   return admins.map((a) => a.id);
 }

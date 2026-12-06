@@ -12,8 +12,8 @@ export async function GET(request: NextRequest) {
     }
 
     const { searchParams } = new URL(request.url);
-    const rawLimit = Number(searchParams.get("limit"));
-    const rawOffset = Number(searchParams.get("offset"));
+    const rawLimit = Number.parseInt(searchParams.get("limit") ?? "", 10);
+    const rawOffset = Number.parseInt(searchParams.get("offset") ?? "", 10);
     const limit = Math.min(100, Math.max(1, Number.isFinite(rawLimit) ? rawLimit : 50));
     const offset = Math.max(0, Number.isFinite(rawOffset) ? rawOffset : 0);
 
