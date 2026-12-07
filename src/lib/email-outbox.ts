@@ -79,6 +79,17 @@ function isDonorInvitePayload(payload: unknown): payload is DonorInvitePayload {
   return typeof value.donorName === "string" && typeof value.portalUrl === "string" && typeof value.expiresAt === "string";
 }
 
+// The OTP code and the donor-portal URL (which embeds the access token) are live credentials.
+function redactSentPayload(kind: string, payload: unknown): Record<string, unknown> | null {
+  if (kind === "otp_verification" && isOtpPayload(payload)) {
+    return { firstName: payload.firstName, redacted: true };
+  }
+  if (kind === "donor_invite" && isDonorInvitePayload(payload)) {
+    return { donorName: payload.donorName, expiresAt: payload.expiresAt, redacted: true };
+  }
+  return null;
+}
+
 export async function processPendingEmailOutbox(limit = 25): Promise<number> {
   const workerId = buildWorkerId();
   const pendingRows = await claimPendingRows(workerId, limit);
@@ -112,9 +123,11 @@ export async function processPendingEmailOutbox(limit = 25): Promise<number> {
         throw new Error("Unsupported outbox payload");
       }
 
+      const redactedPayload = redactSentPayload(row.kind, row.payload);
       const finalizedRows = await db
         .update(emailOutbox)
         .set({
+          ...(redactedPayload ? { payload: redactedPayload } : {}),
           status: "sent",
           sentAt: new Date(),
           processorId: null,
