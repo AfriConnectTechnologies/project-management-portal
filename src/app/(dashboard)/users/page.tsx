@@ -57,6 +57,8 @@ export default function UsersPage() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
+  const [actionError, setActionError] = useState("");
+  const [pendingUserId, setPendingUserId] = useState<string | null>(null);
 
   const [form, setForm] = useState({
     firstName: "",
@@ -132,6 +134,59 @@ export default function UsersPage() {
       setSubmitting(false);
     }
   }
+
+  function userName(user: User) {
+    return `${user.firstName} ${user.lastName}`;
+  }
+
+  async function updateUser(user: User, changes: { role?: string; isActive?: boolean }) {
+    setPendingUserId(user.id);
+    setActionError("");
+    try {
+      const res = await fetch(`/api/users/${user.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(changes),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setActionError(data?.error || t("site.failed_to_update_user", { defaultValue: "Failed to update user" }));
+        return;
+      }
+      setUsers((current) => current.map((u) => (u.id === user.id ? { ...u, ...data.user } : u)));
+    } catch {
+      setActionError(t("site.network_error_please_try_again"));
+    } finally {
+      setPendingUserId(null);
+    }
+  }
+
+  function handleRoleChange(user: User, role: string) {
+    if (role === user.role) return;
+    const roleLabel = ROLE_CONFIG[role] ? t(ROLE_CONFIG[role].label) : role;
+    if (!confirm(t("site.confirm_change_user_role", {
+      defaultValue: "Change {{name}}'s role to {{role}}? They will be signed out of all sessions.",
+      name: userName(user),
+      role: roleLabel,
+    }))) return;
+    void updateUser(user, { role });
+  }
+
+  function handleToggleActive(user: User) {
+    const message = user.isActive
+      ? t("site.confirm_deactivate_user", {
+          defaultValue: "Deactivate {{name}}? They will be signed out and won't be able to log in.",
+          name: userName(user),
+        })
+      : t("site.confirm_activate_user", {
+          defaultValue: "Reactivate {{name}}? They will be able to log in again.",
+          name: userName(user),
+        });
+    if (!confirm(message)) return;
+    void updateUser(user, { isActive: !user.isActive });
+  }
+
+  const isAdmin = currentUser?.role === "admin";
 
   const filteredUsers = users.filter((user) => {
     if (!searchQuery.trim()) return true;
@@ -293,6 +348,12 @@ export default function UsersPage() {
         />
       </div>
 
+      {actionError && (
+        <div className="mb-6 rounded-xl bg-rose-pale px-4 py-3" role="alert">
+          <p className="text-sm text-rose-muted">{actionError}</p>
+        </div>
+      )}
+
       {/* Users list */}
       {filteredUsers.length === 0 ? (
         <div className="py-20 text-center">
@@ -313,23 +374,52 @@ export default function UsersPage() {
                   <th className="px-5 py-3.5 text-left font-medium text-xs uppercase tracking-wider text-muted-foreground">{t("site.department")}</th>
                   <th className="px-5 py-3.5 text-left font-medium text-xs uppercase tracking-wider text-muted-foreground">{t("site.status")}</th>
                   <th className="px-5 py-3.5 text-left font-medium text-xs uppercase tracking-wider text-muted-foreground">{t("site.joined")}</th>
+                  {isAdmin && (
+                    <th className="px-5 py-3.5 text-left font-medium text-xs uppercase tracking-wider text-muted-foreground">{t("site.actions", { defaultValue: "Actions" })}</th>
+                  )}
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
                 {filteredUsers.map((user) => {
                   const roleConfig = ROLE_CONFIG[user.role] || ROLE_CONFIG.team_member;
                   const RoleIcon = roleConfig.icon;
+                  const isSelf = user.id === currentUser.id;
+                  const rowBusy = pendingUserId === user.id;
                   return (
-                    <tr key={user.id} className="hover:bg-muted/30 transition-colors">
+                    <tr key={user.id} className={`hover:bg-muted/30 transition-colors ${user.isActive ? "" : "opacity-60"}`}>
                       <td className="px-5 py-3.5 font-medium text-foreground">
                         {user.firstName} {user.lastName}
+                        {isSelf && (
+                          <span className="ml-2 text-xs font-normal text-muted-foreground">{t("site.you_label", { defaultValue: "(you)" })}</span>
+                        )}
                       </td>
                       <td className="px-5 py-3.5 text-muted-foreground">{user.email}</td>
                       <td className="px-5 py-3.5">
-                        <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold ${roleConfig.bg} ${roleConfig.text}`}>
-                          <RoleIcon className="h-3 w-3" />
-                          {t(roleConfig.label)}
-                        </span>
+                        {isAdmin ? (
+                          <Select
+                            value={user.role}
+                            onValueChange={(value) => handleRoleChange(user, value)}
+                            disabled={isSelf || rowBusy}
+                          >
+                            <SelectTrigger
+                              className="h-8 w-44 rounded-xl text-xs"
+                              aria-label={t("site.role_for_user", { defaultValue: "Role for {{name}}", name: userName(user) })}
+                            >
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="admin">{t("roles.admin")}</SelectItem>
+                              <SelectItem value="project_manager">{t("roles.project_manager")}</SelectItem>
+                              <SelectItem value="team_member">{t("roles.team_member")}</SelectItem>
+                              <SelectItem value="donor">{t("roles.donor")}</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        ) : (
+                          <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold ${roleConfig.bg} ${roleConfig.text}`}>
+                            <RoleIcon className="h-3 w-3" />
+                            {t(roleConfig.label)}
+                          </span>
+                        )}
                       </td>
                       <td className="px-5 py-3.5 text-muted-foreground">{user.department || "—"}</td>
                       <td className="px-5 py-3.5">
@@ -343,6 +433,22 @@ export default function UsersPage() {
                       <td className="px-5 py-3.5 text-muted-foreground">
                         {new Date(user.createdAt).toLocaleDateString()}
                       </td>
+                      {isAdmin && (
+                        <td className="px-5 py-3.5">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={user.isActive ? "outline" : "default"}
+                            className="rounded-xl"
+                            disabled={isSelf || rowBusy}
+                            onClick={() => handleToggleActive(user)}
+                          >
+                            {user.isActive
+                              ? t("site.deactivate")
+                              : t("site.activate")}
+                          </Button>
+                        </td>
+                      )}
                     </tr>
                   );
                 })}

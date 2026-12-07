@@ -27,7 +27,7 @@ function mapLegacyRoleToProfileRole(role: typeof users.$inferSelect.role): Profi
   return "team_member";
 }
 
-function mapProfileRoleToLegacyRole(role: ProfileRole): typeof users.$inferSelect.role {
+export function mapProfileRoleToLegacyRole(role: ProfileRole): typeof users.$inferSelect.role {
   if (role === "admin") return "admin";
   if (role === "project_manager") return "manager";
   return "user";
