@@ -29,6 +29,7 @@ import { getProcurementRequestWithRelations } from "@/lib/procurement-data";
 import { normalizeLineItems, sumLineItems } from "@/lib/procurement-request";
 import { MAX_AMOUNT, PG_UNIQUE_VIOLATION, isUuid, parseAmount, parseDateInput, parseText, pgErrorCode } from "@/lib/validation";
 import { getActiveUserById } from "@/lib/users";
+import { ensureNotDonor } from "@/lib/donor-access";
 
 const PROCUREMENT_REQUEST_NUMBER_MAX_ATTEMPTS = 3;
 
@@ -84,6 +85,9 @@ export async function GET(request: NextRequest) {
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
+
+    const donorError = ensureNotDonor(session.user);
+    if (donorError) return donorError;
 
     const { searchParams } = new URL(request.url);
     const projectId = searchParams.get("projectId");

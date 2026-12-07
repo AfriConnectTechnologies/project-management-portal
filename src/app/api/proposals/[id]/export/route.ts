@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth";
 import { canAccessProposal } from "@/lib/rbac";
 import { getTorExportData, renderTorDocx, renderTorPdf } from "@/lib/proposal-export";
+import { ensureNotDonor } from "@/lib/donor-access";
 
 export async function GET(
   request: NextRequest,
@@ -12,6 +13,9 @@ export async function GET(
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
+
+    const donorError = ensureNotDonor(session.user);
+    if (donorError) return donorError;
 
     const { id } = await params;
     const hasAccess = await canAccessProposal(session.user, id);

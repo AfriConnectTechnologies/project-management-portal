@@ -10,6 +10,7 @@ import { GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { checkUpload, isUuid } from "@/lib/validation";
 import { contentDisposition } from "@/lib/reports/http";
+import { ensureNotDonor } from "@/lib/donor-access";
 import { canManageProposal } from "../../proposal-input";
 import { isProposalReadOnly } from "../../workflow";
 
@@ -22,6 +23,9 @@ export async function GET(
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
+
+    const donorError = ensureNotDonor(session.user);
+    if (donorError) return donorError;
 
     const { id } = await params;
     if (!isUuid(id) || !(await canAccessProposal(session.user, id))) {

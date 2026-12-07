@@ -5,6 +5,7 @@ import { getSession } from "@/lib/auth";
 import { ensureEditAccess } from "@/lib/rbac";
 import { logAuditEvent } from "@/lib/audit";
 import { isUuid } from "@/lib/validation";
+import { ensureNotDonor } from "@/lib/donor-access";
 import { parseTemplateInput } from "../sections";
 
 export async function GET(
@@ -16,6 +17,9 @@ export async function GET(
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
+
+    const donorError = ensureNotDonor(session.user);
+    if (donorError) return donorError;
 
     const { id } = await params;
     if (!isUuid(id)) {

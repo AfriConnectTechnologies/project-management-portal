@@ -13,9 +13,16 @@ const AUTH_ME_TIMEOUT_MS =
 
 const PUBLIC_PAGE_PREFIXES = ["/login", "/verify-otp", "/donor-portal"];
 const FILE_PATH = /\.[a-z0-9]+$/i;
+const DONOR_BLOCKED_PREFIXES = ["/procurement", "/donors", "/proposals", "/financials"];
+const ADMIN_ONLY_PREFIXES = ["/users"];
 
 type SessionClaims = { userId: string; pwc?: boolean; purpose?: string };
 type SessionState = "valid" | "must_change_password" | "invalid" | "unknown";
+type SessionCheck = { state: SessionState; role?: string };
+
+function matchesPrefix(pathname: string, prefixes: string[]): boolean {
+  return prefixes.some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`));
+}
 
 async function verifySessionForEdge(token: string, secret: string): Promise<SessionClaims | null> {
   try {
@@ -35,10 +42,10 @@ function internalOrigin(request: NextRequest): string {
   return `http://127.0.0.1:${port}`;
 }
 
-async function checkSession(request: NextRequest): Promise<SessionState> {
+async function checkSession(request: NextRequest): Promise<SessionCheck> {
   const cookie = request.headers.get("cookie");
   if (!cookie) {
-    return "invalid";
+    return { state: "invalid" };
   }
 
   const controller = new AbortController();
@@ -51,19 +58,22 @@ async function checkSession(request: NextRequest): Promise<SessionState> {
     });
 
     if (response.status === 401) {
-      return "invalid";
+      return { state: "invalid" };
     }
     if (!response.ok) {
-      return "unknown";
+      return { state: "unknown" };
     }
 
-    const data = (await response.json()) as { user?: { mustChangePassword?: boolean } | null };
+    const data = (await response.json()) as { user?: { mustChangePassword?: boolean; role?: string } | null };
     if (!data.user) {
-      return "invalid";
+      return { state: "invalid" };
     }
-    return data.user.mustChangePassword ? "must_change_password" : "valid";
+    return {
+      state: data.user.mustChangePassword ? "must_change_password" : "valid",
+      role: data.user.role,
+    };
   } catch {
-    return "unknown";
+    return { state: "unknown" };
   } finally {
     clearTimeout(timeoutId);
   }
@@ -115,7 +125,7 @@ export async function proxy(request: NextRequest) {
     return NextResponse.next();
   }
 
-  const state = await checkSession(request);
+  const { state, role } = await checkSession(request);
 
   if (state === "invalid") {
     if (isPublicPage) {
@@ -131,6 +141,13 @@ export async function proxy(request: NextRequest) {
   }
 
   if (state === "valid" && (isAuthPage || pathname === "/")) {
+    return redirectTo(request, "/dashboard");
+  }
+
+  if (
+    (role === "donor" && matchesPrefix(pathname, DONOR_BLOCKED_PREFIXES)) ||
+    (role && role !== "admin" && matchesPrefix(pathname, ADMIN_ONLY_PREFIXES))
+  ) {
     return redirectTo(request, "/dashboard");
   }
 

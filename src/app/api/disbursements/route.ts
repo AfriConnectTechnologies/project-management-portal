@@ -6,6 +6,7 @@ import { canAccessDonor, canAccessProject, ensureEditAccess, ensureProjectManage
 import { isUuid, parseAmount, parseDateInput, parseText } from "@/lib/validation";
 import { resolveProjectRefs } from "../expenditures/project-refs";
 import { logAuditEvent } from "@/lib/audit";
+import { ensureNotDonor } from "@/lib/donor-access";
 
 function parseDisbursementDirection(value: unknown): DisbursementDirection | null {
   return value === "outward" || value === "inward" ? value : null;
@@ -17,6 +18,9 @@ export async function GET(request: NextRequest) {
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
+
+    const donorError = ensureNotDonor(session.user);
+    if (donorError) return donorError;
 
     const { searchParams } = new URL(request.url);
     const projectId = searchParams.get("projectId");

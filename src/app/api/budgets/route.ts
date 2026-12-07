@@ -7,6 +7,7 @@ import { logAuditEvent } from "@/lib/audit";
 import { buildBudgetLineTaskDescription, buildBudgetLineTaskTitle } from "@/lib/budget-line-tasks";
 import { isEligibleAssignee } from "@/lib/project-people";
 import { isUuid, parseAmount, parseText } from "@/lib/validation";
+import { ensureNotDonor } from "@/lib/donor-access";
 
 export async function GET(request: NextRequest) {
   try {
@@ -14,6 +15,9 @@ export async function GET(request: NextRequest) {
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
+
+    const donorError = ensureNotDonor(session.user);
+    if (donorError) return donorError;
 
     const { searchParams } = new URL(request.url);
     const projectId = searchParams.get("projectId");

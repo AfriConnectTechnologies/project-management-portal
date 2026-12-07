@@ -6,6 +6,7 @@ import { db, procurementRequests } from "@/db";
 import type { SessionUser } from "@/lib/auth";
 import { canAccessProcurementRequest, canManageProject, ensureEditAccess } from "@/lib/rbac";
 import { isUuid, MAX_AMOUNT, parseAmount, parseText } from "@/lib/validation";
+import { ensureNotDonor } from "@/lib/donor-access";
 
 type AccessResult =
   | { error: NextResponse; procurementRequest?: undefined }
@@ -22,6 +23,8 @@ type AccessResult =
 const NOT_FOUND = () => NextResponse.json({ error: "Procurement request not found" }, { status: 404 });
 
 export async function ensureProcurementReadAccess(user: SessionUser, id: string): Promise<NextResponse | null> {
+  const donorError = ensureNotDonor(user);
+  if (donorError) return donorError;
   if (!isUuid(id) || !(await canAccessProcurementRequest(user, id))) {
     return NOT_FOUND();
   }
