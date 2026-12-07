@@ -572,6 +572,8 @@ export const proposals = pgTable("proposals", {
   torCode: varchar("tor_code", { length: 100 }),
   torSubmissionRef: varchar("tor_submission_ref", { length: 150 }),
   templateData: jsonb("template_data"),
+  // The template's sections as they were when the proposal was created, so later template edits don't relabel it.
+  templateSections: jsonb("template_sections"),
   lookupText: text("lookup_text"),
   submissionDate: timestamp("submission_date"),
   decisionDate: timestamp("decision_date"),

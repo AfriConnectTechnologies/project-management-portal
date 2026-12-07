@@ -5,7 +5,8 @@ import { getSession } from "@/lib/auth";
 import { canAccessDonor, canAccessProject, ensureEditAccess, getAccessibleProposalIds } from "@/lib/rbac";
 import { logAuditEvent } from "@/lib/audit";
 import { isUuid } from "@/lib/validation";
-import { checkTorTemplate, datesOutOfOrder, parseProposalFields } from "./proposal-input";
+import { ensureNotDonor } from "@/lib/donor-access";
+import { checkTorTemplate, datesOutOfOrder, getTemplateSectionsSnapshot, parseProposalFields } from "./proposal-input";
 import { isProposalStatus } from "./workflow";
 
 type ProposalType = "grant" | "tor";
@@ -30,6 +31,9 @@ export async function GET(request: NextRequest) {
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
+
+    const donorError = ensureNotDonor(session.user);
+    if (donorError) return donorError;
 
     const url = new URL(request.url);
     const q = url.searchParams.get("q")?.trim() || "";
@@ -168,6 +172,8 @@ export async function POST(request: NextRequest) {
       }
     }
 
+    const templateSections = await getTemplateSectionsSnapshot(input.templateId);
+
     const [newProposal] = await db
       .insert(proposals)
       .values({
@@ -183,6 +189,7 @@ export async function POST(request: NextRequest) {
         torCode: input.torCode ?? null,
         torSubmissionRef: input.torSubmissionRef ?? null,
         templateData: input.templateData ?? null,
+        templateSections,
         lookupText: buildLookupText({
           title: input.title!,
           description: input.description,

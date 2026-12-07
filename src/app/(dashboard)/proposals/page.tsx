@@ -150,6 +150,7 @@ type Proposal = {
   torCode: string | null;
   torSubmissionRef: string | null;
   templateData: Record<string, string> | null;
+  templateSections?: TemplateSection[] | null;
   status: string;
   amountRequested: number;
   amountApproved: number | null;
@@ -981,7 +982,11 @@ export default function ProposalsPage() {
     );
   });
   const selectedTemplate = templates.find((template) => template.id === formData.templateId);
-  const selectedTemplateSections = selectedTemplate?.sections.map((section, index) => ({
+  const selectedSectionDefinitions =
+    editingProposal?.templateSections && formData.templateId === editingProposal.templateId
+      ? editingProposal.templateSections
+      : selectedTemplate?.sections;
+  const selectedTemplateSections = selectedSectionDefinitions?.map((section, index) => ({
     key: section.key || section.name || `section_${index + 1}`,
     label: section.label || section.name || t("site.section_number", { number: index + 1 }),
     placeholder: section.placeholder || "",
@@ -1453,7 +1458,7 @@ export default function ProposalsPage() {
                     </div>
                   )}
 
-                  {formData.proposalType === "tor" && selectedTemplate?.sections?.length ? (
+                  {formData.proposalType === "tor" && selectedTemplateSections.length > 0 ? (
                     <div className="space-y-3 rounded-[1.5rem] border border-border/70 bg-[linear-gradient(180deg,rgba(254,255,254,0.96),rgba(242,247,240,0.76))] p-5 shadow-sm">
                       <div className="flex items-center justify-between gap-3">
                         <p className="text-sm font-medium text-foreground">{t("site.template_sections")}</p>

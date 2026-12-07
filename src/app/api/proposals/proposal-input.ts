@@ -136,7 +136,7 @@ export function getMissingRequiredTorSections(sections: unknown, templateData: u
 export async function checkTorTemplate(
   templateId: string | null | undefined,
   templateData: unknown,
-  { requireActive }: { requireActive: boolean }
+  { requireActive, snapshotSections }: { requireActive: boolean; snapshotSections?: unknown }
 ): Promise<{ error: string; status: number } | null> {
   if (!templateId) return { error: "Template is required for TOR submissions", status: 400 };
 
@@ -149,8 +149,17 @@ export async function checkTorTemplate(
     return { error: "This template is inactive and can't be used for new proposals", status: 400 };
   }
 
-  const missing = getMissingRequiredTorSections(template.sections, templateData);
+  const missing = getMissingRequiredTorSections(snapshotSections ?? template.sections, templateData);
   return missing.length > 0 ? { error: `Required sections: ${missing.join(", ")}`, status: 400 } : null;
+}
+
+export async function getTemplateSectionsSnapshot(templateId: string | null | undefined): Promise<unknown> {
+  if (!templateId) return null;
+  const template = await db.query.proposalTemplates.findFirst({
+    where: eq(proposalTemplates.id, templateId),
+    columns: { sections: true },
+  });
+  return template?.sections ?? null;
 }
 
 // Changing a proposal is limited to an admin, its author, or the manager of the project it belongs to.

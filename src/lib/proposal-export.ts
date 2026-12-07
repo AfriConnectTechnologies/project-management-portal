@@ -125,7 +125,8 @@ export async function getTorExportData(proposalId: string): Promise<TorExportDat
   if (!proposal || proposal.proposalType !== "tor") return null;
 
   const templateLabels = new Map<string, string>();
-  const templateSections = (proposal.template?.sections as ProposalSection[] | null) || [];
+  const templateSections =
+    ((proposal.templateSections ?? proposal.template?.sections) as ProposalSection[] | null) || [];
   const templateData = (proposal.templateData || {}) as Record<string, string>;
   const usedKeys = new Set<string>();
 
@@ -197,7 +198,7 @@ export async function getTorExportData(proposalId: string): Promise<TorExportDat
       ? {
           name: proposal.template.name,
           category: proposal.template.category,
-          sections: proposal.template.sections as ProposalSection[] | undefined,
+          sections: templateSections,
         }
       : null,
     sections,

@@ -5,9 +5,16 @@ import { getSession } from "@/lib/auth";
 import { canAccessDonor, canAccessProject, canAccessProposal, ensureEditAccess } from "@/lib/rbac";
 import { logAuditEvent } from "@/lib/audit";
 import { isUuid } from "@/lib/validation";
-import { canManageProposal, checkTorTemplate, datesOutOfOrder, parseProposalFields } from "../proposal-input";
+import {
+  canManageProposal,
+  checkTorTemplate,
+  datesOutOfOrder,
+  getTemplateSectionsSnapshot,
+  parseProposalFields,
+} from "../proposal-input";
 import { PROPOSAL_TRANSITIONS, isProposalReadOnly, isProposalStatus, proposalTransitionError } from "../workflow";
 import { createNotification, getAdminUserIds } from "@/lib/notifications";
+import { ensureNotDonor } from "@/lib/donor-access";
 
 function buildLookupText(payload: {
   title?: string | null;
@@ -31,6 +38,9 @@ export async function GET(
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
+
+    const donorError = ensureNotDonor(session.user);
+    if (donorError) return donorError;
 
     const { id } = await params;
     if (!isUuid(id) || !(await canAccessProposal(session.user, id))) {
@@ -160,6 +170,8 @@ export async function PUT(
     ) {
       const templateError = await checkTorTemplate(merged.templateId, merged.templateData, {
         requireActive: merged.templateId !== existingProposal.templateId,
+        snapshotSections:
+          merged.templateId === existingProposal.templateId ? existingProposal.templateSections : null,
       });
       if (templateError) {
         return NextResponse.json({ error: templateError.error }, { status: templateError.status });
@@ -180,12 +192,19 @@ export async function PUT(
       }
     }
 
+    // Rows created before snapshots existed take the template as it is now, so later edits stop relabelling them.
+    const templateSections =
+      merged.templateId !== existingProposal.templateId || existingProposal.templateSections === null
+        ? await getTemplateSectionsSnapshot(merged.templateId)
+        : existingProposal.templateSections;
+
     const statusChanged = nextStatus !== existingProposal.status;
     const now = new Date();
     const [updatedProposal] = await db
       .update(proposals)
       .set({
         ...input,
+        templateSections,
         status: nextStatus,
         ...(statusChanged && nextStatus === "submitted" && !existingProposal.submissionDate && { submissionDate: now }),
         ...(statusChanged && (nextStatus === "approved" || nextStatus === "rejected") && { decisionDate: now }),

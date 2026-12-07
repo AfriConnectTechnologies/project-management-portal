@@ -79,6 +79,7 @@ type Proposal = {
   torCode: string | null;
   torSubmissionRef: string | null;
   templateData: Record<string, string> | null;
+  templateSections?: ProposalSection[] | null;
   status: string;
   amountRequested: number;
   amountApproved: number | null;
@@ -246,7 +247,7 @@ export default function ProposalDetailsPage() {
     const sections: Array<{ key: string; label: string; value: string }> = [];
     const seenKeys = new Set<string>();
 
-    for (const section of proposal.template?.sections || []) {
+    for (const section of proposal.templateSections ?? proposal.template?.sections ?? []) {
       const key = section.key || section.name;
       const label = section.label || section.name;
       if (!key) continue;
