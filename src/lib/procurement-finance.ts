@@ -334,6 +334,7 @@ export async function postSupplierInvoiceToFinancials(params: {
         invoiceNumber: supplierInvoices.invoiceNumber,
         amount: supplierInvoices.amount,
         invoiceDate: supplierInvoices.invoiceDate,
+        status: supplierInvoices.status,
         paymentStatus: supplierInvoices.paymentStatus,
         projectId: procurementRequests.projectId,
         budgetAllocationId: procurementRequests.budgetAllocationId,
@@ -348,7 +349,8 @@ export async function postSupplierInvoiceToFinancials(params: {
       .where(eq(supplierInvoices.id, invoiceId))
       .limit(1);
 
-    if (!invoice) {
+    // Re-checked under the row lock: the invoice may have been voided after the caller looked at it.
+    if (!invoice || invoice.status === "rejected") {
       return null;
     }
 

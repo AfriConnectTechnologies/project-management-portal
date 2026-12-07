@@ -359,6 +359,11 @@ export default function ProcurementDetailPage() {
     && procurementRequest.receipts.length === 0
     && procurementRequest.invoices.length === 0;
   const canRecordInvoice = canManageInvoices && procurementRequest?.purchaseOrder?.status !== "cancelled";
+  const canVoidInvoices =
+    currentUserRole === "admin"
+    && procurementRequest !== null
+    && procurementRequest.status !== "cancelled"
+    && procurementRequest.status !== "rejected";
   const canApprove =
     procurementRequest?.approvalStatus === "pending"
     && currentUserId !== null
@@ -680,6 +685,31 @@ export default function ProcurementDetailPage() {
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || "Failed to record invoice payment");
+      }
+      setDetail(data);
+    });
+  }
+
+  async function handleVoidInvoice(invoice: { id: string; invoiceNumber: string; amount: number }) {
+    const reason = prompt(
+      t("site.confirm_void_invoice", {
+        defaultValue:
+          "Void invoice {{number}} ({{amount}})? Its expenditure and payment are removed from the project's books. Enter a reason (optional):",
+        number: invoice.invoiceNumber,
+        amount: formatCurrency(invoice.amount, "ETB"),
+      })
+    );
+    if (reason === null) return;
+
+    await runAction("void-invoice", async () => {
+      const res = await fetch(`/api/procurement/${requestId}/invoice/${invoice.id}/void`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: reason.trim() || null }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to void invoice");
       }
       setDetail(data);
     });
@@ -1371,8 +1401,10 @@ export default function ProcurementDetailPage() {
                   {t("site.no_invoices_have_been_recorded_yet", { defaultValue: "No invoices have been recorded yet." })}
                 </p>
               ) : (
-                procurementRequest.invoices.map((invoice) => (
-                  <div key={invoice.id} className="rounded-2xl bg-muted/35 p-4">
+                procurementRequest.invoices.map((invoice) => {
+                  const isVoided = invoice.status === "rejected";
+                  return (
+                  <div key={invoice.id} className={`rounded-2xl bg-muted/35 p-4 ${isVoided ? "opacity-70" : ""}`}>
                     <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
                       <div>
                         <p className="font-medium text-foreground">{invoice.invoiceNumber}</p>
@@ -1387,22 +1419,40 @@ export default function ProcurementDetailPage() {
                         )}
                       </div>
                       <div className="text-right">
-                        <p className="text-lg font-semibold text-foreground">{formatCurrency(invoice.amount, "ETB")}</p>
-                        <Badge className={`mt-2 ${statusConfig[invoice.status] || statusConfig.invoiced}`}>
-                          {formatLabel(invoice.status)}
-                        </Badge>
-                        <p className="mt-2 text-sm text-muted-foreground">
-                          {formatLabel(invoice.paymentStatus)}
+                        <p className={`text-lg font-semibold text-foreground ${isVoided ? "line-through" : ""}`}>
+                          {formatCurrency(invoice.amount, "ETB")}
                         </p>
-                        {canManageInvoices && invoice.paymentStatus !== "paid" && (
-                          <Button variant="outline" className="mt-3 rounded-xl" onClick={() => void handleMarkInvoicePaid(invoice.id)}>
-                            {t("site.mark_as_paid", { defaultValue: "Mark as Paid" })}
-                          </Button>
+                        <Badge className={`mt-2 ${statusConfig[invoice.status] || statusConfig.invoiced}`}>
+                          {isVoided ? t("site.invoice_voided", { defaultValue: "Voided" }) : formatLabel(invoice.status)}
+                        </Badge>
+                        {!isVoided && (
+                          <p className="mt-2 text-sm text-muted-foreground">
+                            {formatLabel(invoice.paymentStatus)}
+                          </p>
                         )}
+                        <div className="mt-3 flex flex-wrap justify-end gap-2">
+                          {canManageInvoices && !isVoided && invoice.paymentStatus !== "paid" && (
+                            <Button variant="outline" className="rounded-xl" onClick={() => void handleMarkInvoicePaid(invoice.id)}>
+                              {t("site.mark_as_paid", { defaultValue: "Mark as Paid" })}
+                            </Button>
+                          )}
+                          {canVoidInvoices && !isVoided && (
+                            <Button
+                              variant="outline"
+                              className="rounded-xl text-destructive hover:text-destructive"
+                              disabled={workingAction !== null}
+                              onClick={() => void handleVoidInvoice(invoice)}
+                            >
+                              {workingAction === "void-invoice" ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+                              {t("site.void_invoice", { defaultValue: "Void" })}
+                            </Button>
+                          )}
+                        </div>
                       </div>
                     </div>
                   </div>
-                ))
+                  );
+                })
               )}
             </CardContent>
           </Card>
