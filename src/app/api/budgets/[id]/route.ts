@@ -1,5 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
-import { db, budgetAllocations, expenditures, projects, tasks } from "@/db";
+import {
+  db,
+  budgetAllocations,
+  disbursementLogs,
+  expenditures,
+  procurementRequests,
+  projects,
+  taskDocuments,
+  tasks,
+} from "@/db";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { getSession } from "@/lib/auth";
 import { canAccessProject, ensureProjectManageAccess } from "@/lib/rbac";
@@ -214,6 +223,100 @@ export async function PUT(
     return NextResponse.json({ budgetAllocation: budgetAllocationWithRelations });
   } catch (error) {
     console.error("Error updating budget allocation:", error);
+    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
+  }
+}
+
+class BudgetLineInUseError extends Error {}
+
+export async function DELETE(
+  request: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  try {
+    const session = await getSession();
+    if (!session) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const { id } = await params;
+    if (!isUuid(id)) {
+      return NextResponse.json({ error: "Budget allocation not found" }, { status: 404 });
+    }
+    const existingBudgetAllocation = await db.query.budgetAllocations.findFirst({
+      where: eq(budgetAllocations.id, id),
+      columns: { projectId: true },
+    });
+    if (!existingBudgetAllocation || !(await canAccessProject(session.user, existingBudgetAllocation.projectId))) {
+      return NextResponse.json({ error: "Budget allocation not found" }, { status: 404 });
+    }
+    const accessError = await ensureProjectManageAccess(session.user, existingBudgetAllocation.projectId);
+    if (accessError) return accessError;
+
+    const result = await db.transaction(async (tx) => {
+      // The row lock blocks concurrent inserts that reference this line (their FK check needs a
+      // key-share lock), so nothing financial can attach between the check and the delete.
+      const [locked] = await tx
+        .select({ id: budgetAllocations.id })
+        .from(budgetAllocations)
+        .where(eq(budgetAllocations.id, id))
+        .for("update");
+      if (!locked) return null;
+
+      const [expenditure, procurementRequest, disbursement] = await Promise.all([
+        tx.query.expenditures.findFirst({ where: eq(expenditures.budgetAllocationId, id), columns: { id: true } }),
+        tx.query.procurementRequests.findFirst({ where: eq(procurementRequests.budgetAllocationId, id), columns: { id: true } }),
+        tx.query.disbursementLogs.findFirst({ where: eq(disbursementLogs.budgetAllocationId, id), columns: { id: true } }),
+      ]);
+      if (expenditure || procurementRequest || disbursement) {
+        throw new BudgetLineInUseError();
+      }
+
+      const linkedTask = await tx.query.tasks.findFirst({
+        where: eq(tasks.budgetAllocationId, id),
+        columns: { id: true, status: true, progress: true },
+      });
+      let deletedTaskId: string | null = null;
+      if (linkedTask && linkedTask.status === "pending" && linkedTask.progress === 0) {
+        const [taskExpenditure, taskProcurement, taskDocument] = await Promise.all([
+          tx.query.expenditures.findFirst({ where: eq(expenditures.taskId, linkedTask.id), columns: { id: true } }),
+          tx.query.procurementRequests.findFirst({ where: eq(procurementRequests.taskId, linkedTask.id), columns: { id: true } }),
+          tx.query.taskDocuments.findFirst({ where: eq(taskDocuments.taskId, linkedTask.id), columns: { id: true } }),
+        ]);
+        if (!taskExpenditure && !taskProcurement && !taskDocument) {
+          await tx.delete(tasks).where(eq(tasks.id, linkedTask.id));
+          deletedTaskId = linkedTask.id;
+        }
+      }
+
+      const [deleted] = await tx.delete(budgetAllocations).where(eq(budgetAllocations.id, id)).returning();
+      return deleted ? { deleted, deletedTaskId, keptTaskId: deletedTaskId ? null : linkedTask?.id ?? null } : null;
+    });
+
+    if (!result) {
+      return NextResponse.json({ error: "Budget allocation not found" }, { status: 404 });
+    }
+
+    await logAuditEvent({
+      actorUserId: session.userId,
+      action: "delete",
+      entityType: "budget_allocation",
+      entityId: id,
+      changes: { before: result.deleted, deletedTaskId: result.deletedTaskId, unlinkedTaskId: result.keptTaskId },
+      request,
+    });
+
+    return NextResponse.json({ success: true, deletedTaskId: result.deletedTaskId });
+  } catch (error) {
+    if (error instanceof BudgetLineInUseError) {
+      return NextResponse.json(
+        {
+          error: "This budget line has expenditures, procurement requests or disbursements recorded against it and can't be deleted. Move or remove those records first.",
+        },
+        { status: 409 }
+      );
+    }
+    console.error("Error deleting budget allocation:", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

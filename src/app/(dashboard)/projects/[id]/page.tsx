@@ -41,6 +41,7 @@ import {
   MapPin,
 } from "lucide-react";
 import { formatCurrency } from "@/lib/currency";
+import { CurrencyInput } from "@/components/currency-input";
 import {
   buildDocumentLocationMapUrl,
   DOCUMENT_LOCATION_TIMEOUT_MS,
@@ -206,6 +207,17 @@ type ReportingProfile = {
   leadAgency: string | null;
   implementingPartner: string | null;
   procurementNotes: string | null;
+};
+
+type ProjectFormState = {
+  name: string;
+  description: string;
+  status: string;
+  startDate: string;
+  endDate: string;
+  totalBudget: string;
+  donorId: string;
+  managerId: string;
 };
 
 type UploadLocationState = {
@@ -447,6 +459,20 @@ export default function ProjectProfilePage() {
   const [addingDonorId, setAddingDonorId] = useState("");
   const [showAllBudgetLines, setShowAllBudgetLines] = useState(false);
   const [creatingBudgetTasks, setCreatingBudgetTasks] = useState(false);
+  const [deletingBudgetLineId, setDeletingBudgetLineId] = useState<string | null>(null);
+  const [isEditProjectOpen, setIsEditProjectOpen] = useState(false);
+  const [savingProject, setSavingProject] = useState(false);
+  const [projectFormError, setProjectFormError] = useState("");
+  const [projectForm, setProjectForm] = useState<ProjectFormState>({
+    name: "",
+    description: "",
+    status: "planning",
+    startDate: "",
+    endDate: "",
+    totalBudget: "",
+    donorId: "",
+    managerId: "",
+  });
   const [isReportingSettingsOpen, setIsReportingSettingsOpen] = useState(false);
   const [savingReportingSettings, setSavingReportingSettings] = useState(false);
   const [reportingSettingsError, setReportingSettingsError] = useState("");
@@ -902,6 +928,98 @@ export default function ProjectProfilePage() {
     }
   }
 
+  async function handleDeleteBudgetLine(line: BudgetAllocation) {
+    if (!project) return;
+    if (!confirm(t("site.confirm_delete_budget_line", {
+      defaultValue: "Delete the budget line \"{{name}}\"? This cannot be undone.",
+      name: line.activityName,
+    }))) return;
+    try {
+      setDeletingBudgetLineId(line.id);
+      const res = await fetch(`/api/budgets/${line.id}`, { method: "DELETE" });
+      if (!res.ok) {
+        const title = t("site.failed_to_delete_budget_line", { defaultValue: "Failed to delete budget line" });
+        setPortalInviteFeedback({
+          open: true,
+          title,
+          message: await readApiError(res, title),
+          variant: "error",
+        });
+        return;
+      }
+      await fetchProject();
+    } catch (error) {
+      console.error("Failed to delete budget line:", error);
+    } finally {
+      setDeletingBudgetLineId(null);
+    }
+  }
+
+  function getProjectFormValues(source: Project): ProjectFormState {
+    return {
+      name: source.name,
+      description: source.description ?? "",
+      status: source.status,
+      startDate: source.startDate ? source.startDate.slice(0, 10) : "",
+      endDate: source.endDate ? source.endDate.slice(0, 10) : "",
+      totalBudget: source.totalBudget ? String(source.totalBudget) : "",
+      donorId: source.donorId ?? "",
+      managerId: source.manager.id,
+    };
+  }
+
+  function openProjectEditor() {
+    if (!project) return;
+    setProjectFormError("");
+    setProjectForm(getProjectFormValues(project));
+    setIsEditProjectOpen(true);
+  }
+
+  async function handleSaveProject(e: React.FormEvent) {
+    e.preventDefault();
+    if (!project) return;
+    const initial = getProjectFormValues(project);
+    const payload: Record<string, unknown> = {};
+    if (projectForm.name !== initial.name) payload.name = projectForm.name;
+    if (projectForm.description !== initial.description) payload.description = projectForm.description || null;
+    if (projectForm.status !== initial.status) payload.status = projectForm.status;
+    if (projectForm.startDate !== initial.startDate) payload.startDate = projectForm.startDate || null;
+    if (projectForm.endDate !== initial.endDate) payload.endDate = projectForm.endDate || null;
+    if (projectForm.totalBudget !== initial.totalBudget) payload.totalBudget = projectForm.totalBudget || 0;
+    if (projectForm.donorId !== initial.donorId) payload.donorId = projectForm.donorId || null;
+    if (currentUser?.role === "admin" && projectForm.managerId !== initial.managerId) {
+      payload.managerId = projectForm.managerId;
+    }
+
+    if (Object.keys(payload).length === 0) {
+      setIsEditProjectOpen(false);
+      return;
+    }
+
+    try {
+      setSavingProject(true);
+      setProjectFormError("");
+      const res = await fetch(`/api/projects/${projectId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        setProjectFormError(
+          await readApiError(res, t("site.failed_to_update_project", { defaultValue: "Failed to update project" }))
+        );
+        return;
+      }
+      await fetchProject();
+      setIsEditProjectOpen(false);
+    } catch (error) {
+      console.error("Failed to update project:", error);
+      setProjectFormError(t("site.failed_to_update_project", { defaultValue: "Failed to update project" }));
+    } finally {
+      setSavingProject(false);
+    }
+  }
+
   function openTaskEditor(task: Task, mode: "full" | "progress" = "full") {
     setFormError("");
     setTaskEditMode(mode);
@@ -1274,6 +1392,7 @@ export default function ProjectProfilePage() {
     currentUser
     && (currentUser.role === "admin" || (currentUser.role === "project_manager" && currentUser.id === project.manager.id))
   );
+  const isAdmin = currentUser?.role === "admin";
   const managerOptions = users.some((user) => user.id === project.manager.id)
     ? users
     : [{ ...project.manager, email: project.manager.email ?? "" }, ...users];
@@ -1287,6 +1406,169 @@ export default function ProjectProfilePage() {
         variant={portalInviteFeedback.variant}
         onOpenChange={(open) => setPortalInviteFeedback((prev) => ({ ...prev, open }))}
       />
+      {canManage && (
+        <Dialog
+          open={isEditProjectOpen}
+          onOpenChange={(open) => {
+            setIsEditProjectOpen(open);
+            if (!open) setProjectFormError("");
+          }}
+        >
+          <DialogContent className="max-h-[90vh] overflow-y-auto">
+            <DialogHeader>
+              <DialogTitle className="font-serif">{t("site.edit_project", { defaultValue: "Edit project" })}</DialogTitle>
+            </DialogHeader>
+            <form onSubmit={handleSaveProject} className="space-y-4 mt-4">
+              <div className="space-y-2">
+                <Label htmlFor="edit-project-name">{t("site.project_name")}</Label>
+                <Input
+                  id="edit-project-name"
+                  value={projectForm.name}
+                  onChange={(e) => setProjectForm({ ...projectForm, name: e.target.value })}
+                  required
+                  maxLength={255}
+                  disabled={savingProject}
+                  className="rounded-xl"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="edit-project-description">{t("site.description")}</Label>
+                <Textarea
+                  id="edit-project-description"
+                  value={projectForm.description}
+                  onChange={(e) => setProjectForm({ ...projectForm, description: e.target.value })}
+                  rows={3}
+                  disabled={savingProject}
+                  className="rounded-xl"
+                />
+              </div>
+              <div className="grid gap-4 md:grid-cols-2">
+                <div className="space-y-2">
+                  <Label htmlFor="edit-project-status">{t("site.status")}</Label>
+                  <Select
+                    value={projectForm.status}
+                    onValueChange={(value) => setProjectForm({ ...projectForm, status: value })}
+                    disabled={savingProject}
+                  >
+                    <SelectTrigger id="edit-project-status" className="rounded-xl">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="planning">{t("site.planning")}</SelectItem>
+                      <SelectItem value="active">{t("site.active")}</SelectItem>
+                      <SelectItem value="on_hold">{t("site.on_hold")}</SelectItem>
+                      <SelectItem value="completed">{t("site.completed")}</SelectItem>
+                      <SelectItem value="cancelled">{t("site.cancelled")}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="edit-project-budget">{t("site.total_budget")}</Label>
+                  <CurrencyInput
+                    id="edit-project-budget"
+                    value={projectForm.totalBudget}
+                    onChange={(value) => setProjectForm((prev) => ({ ...prev, totalBudget: value }))}
+                    currency="ETB"
+                    min={0}
+                    disabled={savingProject}
+                  />
+                </div>
+              </div>
+              <div className="grid gap-4 md:grid-cols-2">
+                <div className="space-y-2">
+                  <Label htmlFor="edit-project-start">{t("site.start_date")}</Label>
+                  <Input
+                    id="edit-project-start"
+                    type="date"
+                    value={projectForm.startDate}
+                    onChange={(e) => setProjectForm({ ...projectForm, startDate: e.target.value })}
+                    disabled={savingProject}
+                    className="rounded-xl"
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="edit-project-end">{t("site.end_date")}</Label>
+                  <Input
+                    id="edit-project-end"
+                    type="date"
+                    value={projectForm.endDate}
+                    min={projectForm.startDate || undefined}
+                    onChange={(e) => setProjectForm({ ...projectForm, endDate: e.target.value })}
+                    disabled={savingProject}
+                    className="rounded-xl"
+                  />
+                </div>
+              </div>
+              <div className="grid gap-4 md:grid-cols-2">
+                <div className="space-y-2">
+                  <Label htmlFor="edit-project-donor">{t("site.primary_donor", { defaultValue: "Primary donor" })}</Label>
+                  <Select
+                    value={projectForm.donorId || "_none"}
+                    onValueChange={(value) => setProjectForm({ ...projectForm, donorId: value === "_none" ? "" : value })}
+                    disabled={savingProject}
+                  >
+                    <SelectTrigger id="edit-project-donor" className="rounded-xl">
+                      <SelectValue placeholder={t("site.select_donor")} />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="_none">{t("site.none")}</SelectItem>
+                      {allDonors
+                        .filter((donor) => donor.isActive || donor.id === projectForm.donorId)
+                        .map((donor) => (
+                          <SelectItem key={donor.id} value={donor.id}>
+                            {donor.name}
+                          </SelectItem>
+                        ))}
+                      {projectForm.donorId && project.donor && !allDonors.some((donor) => donor.id === projectForm.donorId) && (
+                        <SelectItem value={project.donor.id}>{project.donor.name}</SelectItem>
+                      )}
+                    </SelectContent>
+                  </Select>
+                </div>
+                {isAdmin && (
+                  <div className="space-y-2">
+                    <Label htmlFor="edit-project-manager">{t("site.project_manager")}</Label>
+                    <Select
+                      value={projectForm.managerId}
+                      onValueChange={(value) => setProjectForm({ ...projectForm, managerId: value })}
+                      disabled={savingProject}
+                    >
+                      <SelectTrigger id="edit-project-manager" className="rounded-xl">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {managerOptions.map((user) => (
+                          <SelectItem key={user.id} value={user.id}>
+                            {user.firstName} {user.lastName}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
+              </div>
+              {projectFormError ? (
+                <p className="text-sm text-destructive">{projectFormError}</p>
+              ) : null}
+              <div className="flex gap-2 justify-end">
+                <Button type="button" variant="ghost" onClick={() => setIsEditProjectOpen(false)} disabled={savingProject}>
+                  {t("site.cancel")}
+                </Button>
+                <Button type="submit" className="rounded-xl" disabled={savingProject}>
+                  {savingProject ? (
+                    <>
+                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                      {t("site.saving")}
+                    </>
+                  ) : (
+                    t("site.save_changes")
+                  )}
+                </Button>
+              </div>
+            </form>
+          </DialogContent>
+        </Dialog>
+      )}
       {/* Top bar */}
       <div className="mb-8 flex items-center justify-between">
         <Button
@@ -1309,6 +1591,9 @@ export default function ProjectProfilePage() {
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
+            <DropdownMenuItem onClick={openProjectEditor}>
+              <Pencil className="h-4 w-4 mr-2" /> {t("site.edit_project", { defaultValue: "Edit project" })}
+            </DropdownMenuItem>
             <DropdownMenuItem onClick={() => handleStatusChange("active")}>
               {t("site.set_active")}
             </DropdownMenuItem>
@@ -1352,7 +1637,7 @@ export default function ProjectProfilePage() {
                 <p className="text-xs text-muted-foreground mb-1.5 flex items-center gap-1.5">
                   <User className="h-3 w-3" /> {t("site.project_manager")}
                 </p>
-                {canManage ? (
+                {isAdmin ? (
                   <Select
                     value={project.manager.id}
                     onValueChange={handleManagerChange}
@@ -1769,16 +2054,33 @@ export default function ProjectProfilePage() {
                             {formatBudget(line.plannedAmount)}
                           </div>
                           {canManage && (
-                            <Button
-                              type="button"
-                              size="icon"
-                              variant="ghost"
-                              className="h-8 w-8 shrink-0 rounded-full"
-                              onClick={() => openBudgetLineEditor(line)}
-                              aria-label={t("site.edit")}
-                            >
-                              <Pencil className="h-4 w-4" />
-                            </Button>
+                            <>
+                              <Button
+                                type="button"
+                                size="icon"
+                                variant="ghost"
+                                className="h-8 w-8 shrink-0 rounded-full"
+                                onClick={() => openBudgetLineEditor(line)}
+                                aria-label={t("site.edit")}
+                              >
+                                <Pencil className="h-4 w-4" />
+                              </Button>
+                              <Button
+                                type="button"
+                                size="icon"
+                                variant="ghost"
+                                className="h-8 w-8 shrink-0 rounded-full text-muted-foreground hover:text-destructive"
+                                onClick={() => handleDeleteBudgetLine(line)}
+                                disabled={deletingBudgetLineId === line.id}
+                                aria-label={t("site.delete_budget_line", { defaultValue: "Delete budget line" })}
+                              >
+                                {deletingBudgetLineId === line.id ? (
+                                  <Loader2 className="h-4 w-4 animate-spin" />
+                                ) : (
+                                  <Trash2 className="h-4 w-4" />
+                                )}
+                              </Button>
+                            </>
                           )}
                         </div>
                       </div>

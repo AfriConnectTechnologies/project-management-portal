@@ -277,7 +277,10 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
         updateData.donorId = null;
       }
     }
-    if (payload.managerId !== undefined && payload.managerId !== null) {
+    if (payload.managerId !== undefined && payload.managerId !== null && payload.managerId !== existingProject.managerId) {
+      if (session.user.role !== "admin") {
+        return NextResponse.json({ error: "Only an admin can change the project manager" }, { status: 403 });
+      }
       if (!(await isEligibleProjectManager(payload.managerId))) {
         return NextResponse.json({ error: "Manager must be an active admin or project manager" }, { status: 400 });
       }
