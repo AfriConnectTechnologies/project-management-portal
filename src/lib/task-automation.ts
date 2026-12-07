@@ -64,12 +64,28 @@ export function buildDerivedTaskFields(
 
   const currentProgress = clampProgress(task.progress);
 
-  // Completion stores 100 and the earlier value is gone, so a reopened task keeps nearly all of it.
+  // Completion overwrites progress with 100 and the earlier value isn't kept, so a reopened task
+  // falls back to the share of its milestones that are still complete.
+  if (currentProgress >= 100 && toValidDate(task.completedAt)) {
+    return {
+      status: derivedStatus,
+      progress: completedMilestoneShare(milestoneStatuses),
+      completedAt: null,
+    };
+  }
+
   return {
     status: derivedStatus,
     progress: currentProgress >= 100 ? 95 : currentProgress,
     completedAt: null,
   };
+}
+
+function completedMilestoneShare(milestoneStatuses: readonly string[]): number {
+  const activeStatuses = milestoneStatuses.filter((status) => status !== "cancelled");
+  if (activeStatuses.length === 0) return 0;
+  const completed = activeStatuses.filter((status) => status === "completed").length;
+  return Math.round((completed / activeStatuses.length) * 100);
 }
 
 function clampProgress(value: number | null | undefined): number {
