@@ -1,13 +1,15 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { DollarSign, ReceiptText, Scale, Leaf, TrendingUp } from "lucide-react";
+import { DollarSign, ReceiptText, Scale, Leaf, TrendingUp, Pencil, Trash2 } from "lucide-react";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { CurrencyInput } from "@/components/currency-input";
 import { formatCurrency as formatCurrencyUtil } from "@/lib/currency";
 
@@ -22,7 +24,7 @@ type Project = {
   donor?: Donor | null;
   projectDonors?: { donor: Donor | null }[];
 };
-type FormKey = "budget" | "expenditure" | DisbursementDirection;
+type FormKey = "budget" | "expenditure" | "expenditure_edit" | "expenditure_list" | DisbursementDirection;
 type FormFeedback = { type: "error" | "warning" | "success"; text: string };
 type BudgetAllocation = {
   id: string;
@@ -44,6 +46,15 @@ type Expenditure = {
   description: string | null;
   project?: { id: string; name: string };
   budgetAllocation?: { id: string; activityName: string; plannedAmount: number } | null;
+  supplierInvoices?: { id: string; procurementRequestId: string }[];
+};
+type ExpenditureEditForm = {
+  donorId: string;
+  budgetAllocationId: string;
+  activityName: string;
+  amount: string;
+  expenditureDate: string;
+  description: string;
 };
 type DisbursementFormState = {
   projectId: string;
@@ -212,6 +223,10 @@ export default function FinancialsPage() {
   });
 
   const [submitting, setSubmitting] = useState<"budget" | "expenditure" | DisbursementDirection | null>(null);
+  const [editingExpenditure, setEditingExpenditure] = useState<Expenditure | null>(null);
+  const [expenditureEditForm, setExpenditureEditForm] = useState<ExpenditureEditForm | null>(null);
+  const [savingExpenditureEdit, setSavingExpenditureEdit] = useState(false);
+  const [deletingExpenditureId, setDeletingExpenditureId] = useState<string | null>(null);
 
   function updateDisbursementForm(direction: DisbursementDirection, updates: Partial<DisbursementFormState>) {
     setDisbursementForms((current) => ({
@@ -318,6 +333,10 @@ export default function FinancialsPage() {
           ? projects.filter((project) => project.managerId === currentUser.id)
           : [],
     [projects, currentUser]
+  );
+  const manageableProjectIds = useMemo(
+    () => new Set(manageableProjects.map((project) => project.id)),
+    [manageableProjects]
   );
 
   function donorsForProject(projectId: string): Donor[] {
@@ -465,6 +484,99 @@ export default function FinancialsPage() {
       setFormFeedback("expenditure", { type: "error", text: t("site.request_failed", { defaultValue: "The request failed. Please try again." }) });
     } finally {
       setSubmitting(null);
+    }
+  }
+
+  function openExpenditureEdit(expense: Expenditure) {
+    setFormFeedback("expenditure_edit", null);
+    setEditingExpenditure(expense);
+    setExpenditureEditForm({
+      donorId: expense.donorId ?? "none",
+      budgetAllocationId: expense.budgetAllocationId ?? "none",
+      activityName: expense.activityName ?? "",
+      amount: String(expense.amount),
+      expenditureDate: expense.expenditureDate.slice(0, 10),
+      description: expense.description ?? "",
+    });
+  }
+
+  function closeExpenditureEdit() {
+    setEditingExpenditure(null);
+    setExpenditureEditForm(null);
+  }
+
+  async function submitExpenditureEdit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingExpenditure || !expenditureEditForm) return;
+    setSavingExpenditureEdit(true);
+    setFormFeedback("expenditure_edit", null);
+
+    try {
+      const res = await fetch(`/api/expenditures/${editingExpenditure.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          donorId: expenditureEditForm.donorId === "none" ? null : expenditureEditForm.donorId,
+          budgetAllocationId:
+            expenditureEditForm.budgetAllocationId === "none" ? null : expenditureEditForm.budgetAllocationId,
+          activityName: expenditureEditForm.activityName || null,
+          amount: expenditureEditForm.amount,
+          expenditureDate: expenditureEditForm.expenditureDate,
+          description: expenditureEditForm.description || null,
+        }),
+      });
+
+      if (!res.ok) {
+        setFormFeedback("expenditure_edit", { type: "error", text: await readApiError(res) });
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      closeExpenditureEdit();
+      setFormFeedback(
+        "expenditure_list",
+        data.warning
+          ? { type: "warning", text: data.warning }
+          : { type: "success", text: t("site.expenditure_updated", { defaultValue: "Expenditure updated." }) }
+      );
+      await fetchFinancialData();
+    } catch (error) {
+      console.error(error);
+      setFormFeedback("expenditure_edit", { type: "error", text: t("site.request_failed", { defaultValue: "The request failed. Please try again." }) });
+    } finally {
+      setSavingExpenditureEdit(false);
+    }
+  }
+
+  async function deleteExpenditure(expense: Expenditure) {
+    if (
+      !confirm(
+        t("site.confirm_delete_expenditure", {
+          defaultValue: "Delete this expenditure of {{amount}}? The project's spent total will go down by the same amount.",
+          amount: formatCurrency(expense.amount),
+        })
+      )
+    ) {
+      return;
+    }
+    setDeletingExpenditureId(expense.id);
+    setFormFeedback("expenditure_list", null);
+
+    try {
+      const res = await fetch(`/api/expenditures/${expense.id}`, { method: "DELETE" });
+      if (!res.ok) {
+        setFormFeedback("expenditure_list", { type: "error", text: await readApiError(res) });
+        return;
+      }
+      setFormFeedback("expenditure_list", {
+        type: "success",
+        text: t("site.expenditure_deleted", { defaultValue: "Expenditure deleted." }),
+      });
+      await fetchFinancialData();
+    } catch (error) {
+      console.error(error);
+      setFormFeedback("expenditure_list", { type: "error", text: t("site.request_failed", { defaultValue: "The request failed. Please try again." }) });
+    } finally {
+      setDeletingExpenditureId(null);
     }
   }
 
@@ -1013,6 +1125,7 @@ export default function FinancialsPage() {
 
             <div className="bg-card rounded-2xl p-6">
               <h2 className="font-serif text-xl text-foreground mb-4">{t("site.recent_expenditures")}</h2>
+              <div className="mb-3">{renderFeedback("expenditure_list")}</div>
               {filteredExpenditures.length === 0 ? (
                 <div className="py-10 text-center">
                   <TrendingUp className="h-8 w-8 mx-auto mb-2 text-primary/15" />
@@ -1020,17 +1133,52 @@ export default function FinancialsPage() {
                 </div>
               ) : (
                 <div className="space-y-2.5">
-                  {filteredExpenditures.map((expense) => (
-                    <div key={expense.id} className="rounded-xl border border-border p-4 hover:bg-muted/30 transition-colors">
-                      <div className="flex items-center justify-between gap-2">
-                        <p className="font-medium text-foreground">{expense.activityName || expense.budgetAllocation?.activityName || t("site.general")}</p>
-                        <p className="font-serif text-lg text-rose-muted">{formatCurrency(expense.amount)}</p>
+                  {filteredExpenditures.map((expense) => {
+                    const procurementRequestId = expense.supplierInvoices?.[0]?.procurementRequestId;
+                    const canChange = !procurementRequestId && manageableProjectIds.has(expense.projectId);
+                    return (
+                      <div key={expense.id} className="rounded-xl border border-border p-4 hover:bg-muted/30 transition-colors">
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="font-medium text-foreground">{expense.activityName || expense.budgetAllocation?.activityName || t("site.general")}</p>
+                          <p className="font-serif text-lg text-rose-muted">{formatCurrency(expense.amount)}</p>
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-xs text-muted-foreground">
+                            {expense.project?.name || t("site.unknown_project")} · {parseYYYYMMDDAsLocal(expense.expenditureDate).toLocaleDateString()}
+                          </p>
+                          {procurementRequestId ? (
+                            <Link href={`/procurement/${procurementRequestId}`} className="text-xs text-primary hover:underline">
+                              {t("site.expenditure_from_procurement", { defaultValue: "From procurement" })}
+                            </Link>
+                          ) : canChange ? (
+                            <div className="flex items-center gap-1">
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className="h-7 rounded-lg px-2 text-xs"
+                                onClick={() => openExpenditureEdit(expense)}
+                              >
+                                <Pencil className="mr-1 h-3.5 w-3.5" />
+                                {t("site.edit")}
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className="h-7 rounded-lg px-2 text-xs text-destructive hover:text-destructive"
+                                disabled={deletingExpenditureId === expense.id}
+                                onClick={() => void deleteExpenditure(expense)}
+                              >
+                                <Trash2 className="mr-1 h-3.5 w-3.5" />
+                                {t("site.delete")}
+                              </Button>
+                            </div>
+                          ) : null}
+                        </div>
                       </div>
-                      <p className="text-xs text-muted-foreground mt-1">
-                        {expense.project?.name || t("site.unknown_project")} · {parseYYYYMMDDAsLocal(expense.expenditureDate).toLocaleDateString()}
-                      </p>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1105,6 +1253,112 @@ export default function FinancialsPage() {
           )}
         </div>
       )}
+
+      <Dialog open={editingExpenditure !== null} onOpenChange={(open) => { if (!open) closeExpenditureEdit(); }}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="font-serif text-xl">
+              {t("site.edit_expenditure", { defaultValue: "Edit expenditure" })}
+            </DialogTitle>
+            <DialogDescription className="text-muted-foreground">
+              {editingExpenditure?.project?.name || t("site.unknown_project")}
+            </DialogDescription>
+          </DialogHeader>
+          {editingExpenditure && expenditureEditForm && (
+            <form onSubmit={submitExpenditureEdit} className="space-y-4">
+              <div className="space-y-2">
+                <Label>{t("site.donor")}</Label>
+                <Select
+                  value={expenditureEditForm.donorId}
+                  onValueChange={(value) => setExpenditureEditForm((prev) => (prev ? { ...prev, donorId: value } : prev))}
+                >
+                  <SelectTrigger className="rounded-xl"><SelectValue placeholder={t("site.select_donor")} /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="none">{t("site.not_specified")}</SelectItem>
+                    {donorsForProject(editingExpenditure.projectId).map((donor) => (
+                      <SelectItem key={donor.id} value={donor.id}>{donor.name}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-2">
+                <Label>{t("site.budget_line")}</Label>
+                <Select
+                  value={expenditureEditForm.budgetAllocationId}
+                  onValueChange={(value) =>
+                    setExpenditureEditForm((prev) => (prev ? { ...prev, budgetAllocationId: value } : prev))
+                  }
+                >
+                  <SelectTrigger className="rounded-xl"><SelectValue placeholder={t("site.select_budget_line")} /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="none">{t("site.not_linked")}</SelectItem>
+                    {(budgetAllocationsByProjectId.get(editingExpenditure.projectId) ?? []).map((budget) => (
+                      <SelectItem key={budget.id} value={budget.id}>
+                        {budget.activityName} ({formatCurrency(budget.plannedAmount)})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="edit-expenditure-activity">{t("site.activity_name")}</Label>
+                <Input
+                  id="edit-expenditure-activity"
+                  value={expenditureEditForm.activityName}
+                  onChange={(e) => setExpenditureEditForm((prev) => (prev ? { ...prev, activityName: e.target.value } : prev))}
+                  className="rounded-xl"
+                />
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="edit-expenditure-amount">{t("site.amount")}</Label>
+                <CurrencyInput
+                  id="edit-expenditure-amount"
+                  value={expenditureEditForm.amount}
+                  onChange={(val) => setExpenditureEditForm((prev) => (prev ? { ...prev, amount: val } : prev))}
+                  currency="ETB"
+                  min={1}
+                  required
+                />
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="edit-expenditure-date">{t("site.date")}</Label>
+                <Input
+                  id="edit-expenditure-date"
+                  type="date"
+                  value={expenditureEditForm.expenditureDate}
+                  onChange={(e) => setExpenditureEditForm((prev) => (prev ? { ...prev, expenditureDate: e.target.value } : prev))}
+                  required
+                  className="rounded-xl"
+                />
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="edit-expenditure-description">{t("site.description")}</Label>
+                <Textarea
+                  id="edit-expenditure-description"
+                  value={expenditureEditForm.description}
+                  onChange={(e) => setExpenditureEditForm((prev) => (prev ? { ...prev, description: e.target.value } : prev))}
+                  className="rounded-xl"
+                />
+              </div>
+
+              {renderFeedback("expenditure_edit")}
+              <DialogFooter>
+                <Button type="button" variant="outline" className="rounded-xl" onClick={closeExpenditureEdit}>
+                  {t("site.cancel")}
+                </Button>
+                <Button type="submit" disabled={savingExpenditureEdit} className="rounded-xl">
+                  {savingExpenditureEdit ? t("site.saving") : t("site.save_changes")}
+                </Button>
+              </DialogFooter>
+            </form>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

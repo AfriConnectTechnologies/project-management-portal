@@ -6,6 +6,7 @@ import { canAccessProject, ensureEditAccess, ensureProjectManageAccess, getAcces
 import { isUuid, parseAmount, parseDateInput, parseText, pgErrorCode, PG_NUMERIC_OUT_OF_RANGE } from "@/lib/validation";
 import { getOverBudgetWarning, resolveProjectRefs } from "./project-refs";
 import { logAuditEvent } from "@/lib/audit";
+import { ensureNotDonor } from "@/lib/donor-access";
 
 export async function GET(request: NextRequest) {
   try {
@@ -13,6 +14,9 @@ export async function GET(request: NextRequest) {
     if (!session) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
+
+    const donorError = ensureNotDonor(session.user);
+    if (donorError) return donorError;
 
     const { searchParams } = new URL(request.url);
     const projectId = searchParams.get("projectId");
@@ -57,6 +61,9 @@ export async function GET(request: NextRequest) {
         },
         creator: {
           columns: { id: true, firstName: true, lastName: true },
+        },
+        supplierInvoices: {
+          columns: { id: true, procurementRequestId: true },
         },
       },
       orderBy: [desc(expenditures.expenditureDate)],
